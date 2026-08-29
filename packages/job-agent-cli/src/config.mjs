@@ -25,7 +25,7 @@ export function loadRuntimeConfig () {
   }
   const boss = sourceRuntimeFiles.readConfigFile('boss.json') ?? {}
   const llm = sourceRuntimeFiles.readConfigFile('llm.json') ?? []
-  return { boss, llm, storageFilePath: sourceStorageFilePath }
+  return { boss, llm, storageFilePath: runtimeContext.dataRoot }
 }
 
 export function readRuntimeConfigFile (fileName, fallback = null) {
@@ -86,16 +86,14 @@ export function getJobAgentBrowserProfileDir () {
 
 export function getAuditLogPath () {
   const runtimeContext = getRuntimeContext()
-  return runtimeContext.mode === 'installed'
-    ? path.join(runtimeContext.auditRoot, 'job-agent-audit.jsonl')
-    : path.join(sourceStorageFilePath, 'job-agent-audit.jsonl')
+  return path.join(runtimeContext.auditRoot, 'job-agent-audit.jsonl')
 }
 
 export function getAuthorizationTokenStorePath () {
   const runtimeContext = getRuntimeContext()
-  return runtimeContext.mode === 'installed'
-    ? path.join(runtimeContext.tokenRoot, 'application-authorization-tokens.json')
-    : path.join(sourceStorageFilePath, 'job-agent-authorization-tokens.json')
+  return path.join(runtimeContext.tokenRoot, runtimeContext.mode === 'installed'
+    ? 'application-authorization-tokens.json'
+    : 'job-agent-authorization-tokens.json')
 }
 
 export function readBrowserState () {

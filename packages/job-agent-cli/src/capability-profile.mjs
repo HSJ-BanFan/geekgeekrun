@@ -19,13 +19,36 @@ const cacheFileName = 'candidate-capability-profile.json'
 const listLimit = 12
 const summaryListLimit = 8
 const summaryTextLimit = 320
-const defaultStorageFilePath = getRuntimeContext().dataRoot
 
 export function getCapabilityProfileCachePath ({
-  storageDir = defaultStorageFilePath,
+  storageDir,
   cacheFilePath,
 } = {}) {
-  return cacheFilePath || path.join(storageDir, cacheFileName)
+  if (cacheFilePath) return path.resolve(String(cacheFilePath))
+  const resolvedStorageDir = storageDir === undefined
+    ? getRuntimeContext().dataRoot
+    : storageDir
+  return path.join(resolvedStorageDir, cacheFileName)
+}
+
+export function getCapabilityProfileLegacyCachePath ({
+  storageDir,
+  cacheFilePath,
+  legacyStorageDir,
+  legacyCacheFilePath,
+} = {}) {
+  if (legacyCacheFilePath) return path.resolve(String(legacyCacheFilePath))
+  if (storageDir !== undefined && legacyStorageDir === undefined) return ''
+  if (cacheFilePath && legacyStorageDir === undefined) return ''
+
+  const resolvedLegacyStorageDir = legacyStorageDir === undefined
+    ? getRuntimeContext().legacyStorageRoot
+    : legacyStorageDir
+  if (!resolvedLegacyStorageDir) return ''
+
+  const legacyPath = path.join(resolvedLegacyStorageDir, cacheFileName)
+  const primaryPath = getCapabilityProfileCachePath({ storageDir, cacheFilePath })
+  return path.resolve(legacyPath) === path.resolve(primaryPath) ? '' : legacyPath
 }
 
 export function readCapabilityProfileCache (options = {}) {
@@ -41,13 +64,35 @@ export function readCapabilityProfileCache (options = {}) {
 export function inspectCapabilityProfileCache ({
   bossConfig = {},
   candidateProfile = null,
-  storageDir = defaultStorageFilePath,
+  storageDir,
   cacheFilePath,
+  legacyStorageDir,
+  legacyCacheFilePath,
   schemaVersion = CAPABILITY_PROFILE_SCHEMA_VERSION,
   promptVersion = CAPABILITY_PROFILE_PROMPT_VERSION,
 } = {}) {
   const resolvedCachePath = getCapabilityProfileCachePath({ storageDir, cacheFilePath })
-  const cache = readCapabilityProfileCache({ cacheFilePath: resolvedCachePath })
+  const primaryRead = readCapabilityProfileCacheFile(resolvedCachePath)
+  const resolvedLegacyCachePath = getCapabilityProfileLegacyCachePath({
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
+  })
+  const legacyRead = !primaryRead.exists && resolvedLegacyCachePath
+    ? readCapabilityProfileCacheFile(resolvedLegacyCachePath)
+    : { exists: false, cache: null, invalid: false }
+  const source = primaryRead.exists
+    ? 'data'
+    : legacyRead.exists
+      ? 'legacy-storage'
+      : null
+  const sourceCacheFilePath = source === 'data'
+    ? resolvedCachePath
+    : source === 'legacy-storage'
+      ? resolvedLegacyCachePath
+      : null
+  const cache = source === 'data' ? primaryRead.cache : legacyRead.cache
   const currentSourceFingerprints = buildSourceFingerprints({ bossConfig, candidateProfile })
   const currentMetadata = {
     schemaVersion,
@@ -56,14 +101,28 @@ export function inspectCapabilityProfileCache ({
   }
 
   if (!cache) {
+    const reasons = primaryRead.exists && primaryRead.invalid
+      ? ['cache_invalid']
+      : legacyRead.exists && legacyRead.invalid
+        ? ['legacy_cache_invalid']
+        : ['cache_missing']
     return {
       exists: false,
       fresh: false,
-      reasons: ['cache_missing'],
+      reasons,
       cacheFilePath: resolvedCachePath,
+      source,
+      sourceCacheFilePath,
       currentMetadata,
       metadata: null,
       summary: null,
+      migration: buildMigrationStatus({
+        source,
+        sourceCacheFilePath,
+        targetPath: resolvedCachePath,
+        fresh: false,
+        valid: false,
+      }),
     }
   }
 
@@ -79,9 +138,155 @@ export function inspectCapabilityProfileCache ({
     fresh: reasons.length === 0,
     reasons,
     cacheFilePath: resolvedCachePath,
+    source,
+    sourceCacheFilePath,
     currentMetadata,
     metadata: summarizeCacheMetadata(cache),
     summary: summarizeCapabilityProfileCache(cache),
+    migration: buildMigrationStatus({
+      source,
+      sourceCacheFilePath,
+      targetPath: resolvedCachePath,
+      fresh: reasons.length === 0 && Boolean(summarizeCapabilityProfileCache(cache)),
+      valid: true,
+    }),
+  }
+}
+
+function readCapabilityProfileCacheFile (cachePath) {
+  if (!cachePath || !fs.existsSync(cachePath)) {
+    return { exists: false, cache: null, invalid: false }
+  }
+  try {
+    const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'))
+    return {
+      exists: true,
+      cache: isRecord(cache) ? cache : null,
+      invalid: !isRecord(cache),
+    }
+  } catch {
+    return { exists: true, cache: null, invalid: true }
+  }
+}
+
+export function migrateCapabilityProfileCache ({
+  bossConfig = {},
+  candidateProfile = null,
+  storageDir,
+  cacheFilePath,
+  legacyStorageDir,
+  legacyCacheFilePath,
+  schemaVersion = CAPABILITY_PROFILE_SCHEMA_VERSION,
+  promptVersion = CAPABILITY_PROFILE_PROMPT_VERSION,
+  confirm = false,
+} = {}) {
+  const status = inspectCapabilityProfileCache({
+    bossConfig,
+    candidateProfile,
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
+    schemaVersion,
+    promptVersion,
+  })
+  const baseResult = {
+    cacheFilePath: status.cacheFilePath,
+    sourceCacheFilePath: status.sourceCacheFilePath,
+    status,
+    migrated: false,
+    dryRun: !confirm,
+    wouldMigrate: false,
+  }
+
+  if (status.source === 'data') {
+    return {
+      ok: true,
+      ...baseResult,
+      reasonCode: 'PRIMARY_DATA_PRESENT',
+    }
+  }
+
+  if (status.source !== 'legacy-storage') {
+    return {
+      ok: true,
+      ...baseResult,
+      reasonCode: status.reasons.includes('legacy_cache_invalid')
+        ? 'LEGACY_CACHE_INVALID'
+        : 'LEGACY_DATA_NOT_FOUND',
+    }
+  }
+
+  if (!status.fresh || !status.migration.available) {
+    return {
+      ok: false,
+      ...baseResult,
+      reasonCode: status.reasons.includes('legacy_cache_invalid')
+        ? 'LEGACY_CACHE_INVALID'
+        : 'LEGACY_CACHE_NOT_FRESH',
+    }
+  }
+
+  const cache = readCapabilityProfileCache({ cacheFilePath: status.sourceCacheFilePath })
+  const sensitiveLeak = findSensitiveLeak(cache, { bossConfig, candidateProfile })
+  if (sensitiveLeak) {
+    return {
+      ok: false,
+      ...baseResult,
+      reasonCode: 'LEGACY_CACHE_SENSITIVE_OUTPUT',
+      error: `Legacy Candidate Capability Profile contains sensitive source material: ${sensitiveLeak.kind}`,
+    }
+  }
+
+  baseResult.wouldMigrate = true
+  if (!confirm) {
+    return {
+      ok: true,
+      ...baseResult,
+      reasonCode: 'MIGRATION_CONFIRMATION_REQUIRED',
+    }
+  }
+
+  if (fs.existsSync(status.cacheFilePath)) {
+    return {
+      ok: true,
+      ...baseResult,
+      dryRun: false,
+      reasonCode: 'PRIMARY_DATA_PRESENT',
+    }
+  }
+
+  try {
+    writeJsonAtomically(status.cacheFilePath, cache)
+  } catch (err) {
+    return {
+      ok: false,
+      ...baseResult,
+      dryRun: false,
+      error: err?.message ?? String(err),
+      reasonCode: 'CAPABILITY_PROFILE_MIGRATION_FAILED',
+    }
+  }
+
+  const migratedStatus = inspectCapabilityProfileCache({
+    bossConfig,
+    candidateProfile,
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
+    schemaVersion,
+    promptVersion,
+  })
+  return {
+    ok: migratedStatus.source === 'data' && migratedStatus.fresh,
+    ...baseResult,
+    dryRun: false,
+    migrated: migratedStatus.source === 'data' && migratedStatus.fresh,
+    status: migratedStatus,
+    reasonCode: migratedStatus.source === 'data' && migratedStatus.fresh
+      ? null
+      : 'CAPABILITY_PROFILE_MIGRATION_FAILED',
   }
 }
 
@@ -90,8 +295,10 @@ export async function buildOrRefreshCapabilityProfile ({
   candidateProfile = null,
   llmConfig = [],
   forceRefresh = false,
-  storageDir = defaultStorageFilePath,
+  storageDir,
   cacheFilePath,
+  legacyStorageDir,
+  legacyCacheFilePath,
   schemaVersion = CAPABILITY_PROFILE_SCHEMA_VERSION,
   promptVersion = CAPABILITY_PROFILE_PROMPT_VERSION,
   generateProfile = generateCapabilityProfileWithLlm,
@@ -101,7 +308,10 @@ export async function buildOrRefreshCapabilityProfile ({
   const status = inspectCapabilityProfileCache({
     bossConfig,
     candidateProfile,
-    cacheFilePath: resolvedCachePath,
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
     schemaVersion,
     promptVersion,
   })
@@ -192,7 +402,10 @@ export async function buildOrRefreshCapabilityProfile ({
   const refreshedStatus = inspectCapabilityProfileCache({
     bossConfig,
     candidateProfile,
-    cacheFilePath: resolvedCachePath,
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
     schemaVersion,
     promptVersion,
   })
@@ -344,6 +557,30 @@ function summarizeCacheMetadata (cache) {
     promptVersion: cache.promptVersion ?? '',
     generatedAt: cache.generatedAt ?? '',
     sourceFingerprints: cache.sourceFingerprints ?? {},
+  }
+}
+
+function buildMigrationStatus ({
+  source,
+  sourceCacheFilePath,
+  targetPath,
+  fresh,
+  valid,
+}) {
+  const legacy = source === 'legacy-storage'
+  return {
+    available: legacy && valid && fresh,
+    sourcePath: legacy ? sourceCacheFilePath : null,
+    targetPath,
+    reasonCode: legacy
+      ? !valid
+        ? 'LEGACY_CACHE_INVALID'
+        : fresh
+          ? 'LEGACY_DATA_AVAILABLE'
+          : 'LEGACY_CACHE_NOT_FRESH'
+      : source === 'data'
+        ? 'PRIMARY_DATA_PRESENT'
+        : 'LEGACY_DATA_NOT_FOUND',
   }
 }
 
@@ -565,6 +802,21 @@ function stableSerialize (value) {
   return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableSerialize(value[key])}`).join(',')}}`
 }
 
+function writeJsonAtomically (filePath, value) {
+  const directory = path.dirname(filePath)
+  fs.mkdirSync(directory, { recursive: true })
+  const temporaryPath = path.join(
+    directory,
+    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`
+  )
+  try {
+    fs.writeFileSync(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+    fs.renameSync(temporaryPath, filePath)
+  } finally {
+    if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath)
+  }
+}
+
 function normalizeJsonContent (content) {
   const text = String(content ?? '').trim()
   const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(text)
@@ -602,4 +854,8 @@ function extractFirstJsonObject (text) {
     }
   }
   return null
+}
+
+function isRecord (value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }

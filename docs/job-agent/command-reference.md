@@ -19,6 +19,8 @@
 | `ggr-sidecar version` | Direct sidecar compatibility diagnostic. |
 | `ggr agent version` | Verify canonical `ggr` dispatch to the installed sidecar. |
 
+`ggr doctor` reports whether the installed data root contains the Candidate Capability Profile and whether a legacy desktop cache is available for migration. Preview that migration without writing with `ggr capability-profile migrate`; copy it into the installed data root only with `ggr capability-profile migrate --confirm`. The legacy cache is retained after migration.
+
 ## Browser setup
 
 | Command | Purpose |
@@ -63,6 +65,7 @@ The installed distribution exposes the same evaluation, greeting, authorization,
 ```text
 ggr snapshot
 ggr capability-profile [--refresh]
+ggr capability-profile migrate [--confirm]
 ggr extract-job --job <file>
 ggr extract-job --from-browser [--recall-keyword <value>] [--city <code>]
 ggr evaluate-job --job <file> [--llm]

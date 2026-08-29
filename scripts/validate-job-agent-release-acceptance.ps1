@@ -20,7 +20,7 @@ $record = gh issue view $IssueNumber --repo $Repository --json number,title,body
 if ($LASTEXITCODE -ne 0 -or $null -eq $record) {
     throw "RELEASE_ACCEPTANCE_RECORD_NOT_FOUND"
 }
-$body = [string]$record.body
+$body = ([string]$record.body) -replace "\r\n?", "`n"
 $expectedHash = $InstallerSha256.ToLowerInvariant()
 
 if ([string]$record.state -ne "CLOSED") {

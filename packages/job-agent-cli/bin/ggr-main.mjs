@@ -11,7 +11,11 @@ import { evaluateJobWithLlm } from '../src/llm-evaluator.mjs'
 import { resolveFinalDecision } from '../src/final-decision.mjs'
 import { buildCandidateProfile, summarizeCandidateProfile } from '../src/candidate-profile.mjs'
 import { resolveCityCode } from '../src/city-codes.mjs'
-import { buildOrRefreshCapabilityProfile, inspectCapabilityProfileCache } from '../src/capability-profile.mjs'
+import {
+  buildOrRefreshCapabilityProfile,
+  inspectCapabilityProfileCache,
+  migrateCapabilityProfileCache,
+} from '../src/capability-profile.mjs'
 import {
   buildGuardedPersonalizedGreetingPlan,
   buildGuardedPersonalizedGreetingSelection,
@@ -152,6 +156,19 @@ function snapshot () {
 async function capabilityProfile (argv) {
   const { boss, llm } = loadRuntimeConfig()
   const candidateProfile = buildCandidateProfile(boss)
+  if (argv._[1] === 'migrate') {
+    const result = migrateCapabilityProfileCache({
+      bossConfig: boss,
+      candidateProfile,
+      confirm: argv.confirm,
+    })
+    if (!result.ok) process.exitCode = 1
+    return {
+      ...result,
+      command: 'capability-profile',
+      action: 'migrate',
+    }
+  }
   const result = await buildOrRefreshCapabilityProfile({
     bossConfig: boss,
     candidateProfile,
@@ -1184,6 +1201,7 @@ function usage () {
       'ggr agent <sidecar-command>',
       'ggr snapshot',
       'ggr capability-profile [--refresh]',
+      'ggr capability-profile migrate [--confirm]',
       'ggr extract-job --job job.json',
       'ggr extract-job --from-browser [--recall-keyword value] [--city code]',
       'ggr evaluate-job --job job.json [--llm]',

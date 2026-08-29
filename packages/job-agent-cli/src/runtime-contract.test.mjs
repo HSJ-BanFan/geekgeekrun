@@ -389,7 +389,7 @@ test('installed market-jobs --plan-only resolves default and explicit artifact p
   })
 })
 
-test('source market-jobs --plan-only retains the desktop storage default until installed mode is selected', async () => {
+test('source market-jobs --plan-only uses the new data artifact root while preserving legacy browser storage', async () => {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ggr-source-runtime-'))
   const cwd = path.join(tempHome, 'working-directory')
   fs.mkdirSync(cwd, { recursive: true })
@@ -416,12 +416,93 @@ test('source market-jobs --plan-only retains the desktop storage default until i
 
     assert.equal(
       path.dirname(output.rawArtifactPath),
-      path.join(tempHome, '.geekgeekrun', 'storage', 'market-jobs')
+      path.join(tempHome, '.geekgeekrun', 'data', 'artifacts', 'market-jobs')
     )
     assert.equal(fs.existsSync(path.join(tempHome, '.geekgeekrun')), false)
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true })
   }
+})
+
+test('source runtime keeps legacy browser storage separate from the new data and artifact roots', async () => {
+  const { getRuntimeContext } = await import(`./runtime-context.mjs?data-root=${Date.now()}`)
+  const homeDir = path.join(os.tmpdir(), `ggr-runtime-home-${Date.now()}`)
+  const runtime = getRuntimeContext({
+    env: {
+      GGR_JOB_AGENT_MODE: '',
+      GGR_JOB_AGENT_HOME: '',
+      GGR_JOB_AGENT_INSTALL_MANIFEST: '',
+    },
+    cwd: path.join(homeDir, 'worktree'),
+    homeDir,
+  })
+
+  assert.equal(runtime.mode, 'source')
+  assert.equal(runtime.dataRoot, path.join(homeDir, '.geekgeekrun', 'data'))
+  assert.equal(runtime.legacyStorageRoot, path.join(homeDir, '.geekgeekrun', 'storage'))
+  assert.equal(runtime.browserRoot, runtime.legacyStorageRoot)
+  assert.equal(runtime.artifactRoot, path.join(runtime.dataRoot, 'artifacts'))
+  assert.equal(runtime.auditRoot, path.join(runtime.dataRoot, 'audit'))
+  assert.equal(runtime.tokenRoot, path.join(runtime.dataRoot, 'tokens'))
+})
+
+test('doctor exposes a legacy capability cache that can be migrated into the installed data root', async () => {
+  await withInstalledFixture(async ({ cwd, env, runtimeHome, desktopHome }) => {
+    const legacyCachePath = path.join(desktopHome, '.geekgeekrun', 'storage', 'candidate-capability-profile.json')
+    fs.mkdirSync(path.dirname(legacyCachePath), { recursive: true })
+    fs.writeFileSync(legacyCachePath, '{"schemaVersion":"candidate-capability-profile.v1"}\n')
+
+    const { stdout } = await runGgr(['doctor'], { cwd, env })
+    const output = JSON.parse(stdout)
+
+    assert.equal(output.ok, true)
+    assert.equal(output.checks.data.capabilityProfile.primary.exists, false)
+    assert.equal(output.checks.data.capabilityProfile.legacy.exists, true)
+    assert.equal(output.checks.data.capabilityProfile.migration.available, true)
+    assert.equal(output.checks.data.capabilityProfile.migration.reasonCode, 'LEGACY_DATA_AVAILABLE')
+    assert.equal(output.checks.data.capabilityProfile.migration.targetPath, path.join(runtimeHome, 'data', 'candidate-capability-profile.json'))
+  })
+})
+
+test('capability-profile migrate previews before confirming a legacy cache copy', async () => {
+  await withInstalledFixture(async ({ cwd, env, runtimeHome, desktopHome }) => {
+    const { buildOrRefreshCapabilityProfile } = await import(`./capability-profile.mjs?contract=${Date.now()}-migration-cli`)
+    const legacyStorageDir = path.join(desktopHome, '.geekgeekrun', 'storage')
+    const generated = await buildOrRefreshCapabilityProfile({
+      bossConfig: {},
+      candidateProfile: null,
+      llmConfig: [{
+        providerCompleteApiUrl: 'https://llm.example.test/v1',
+        providerApiSecret: 'test-secret',
+        model: 'test-model',
+      }],
+      storageDir: legacyStorageDir,
+      generateProfile: async () => ({
+        demonstratedAbilities: [{ ability: 'Evidence review', evidenceSummary: 'Reviewed structured work evidence.' }],
+        supportingEvidenceSummaries: ['Structured evidence was available for review.'],
+        targetRoleDirection: 'Evidence-based job evaluation',
+        transferableStrengths: ['Structured reasoning'],
+        gaps: ['No additional target-role evidence supplied'],
+        framingBoundaries: ['Do not claim unsupported credentials or outcomes'],
+      }),
+    })
+    assert.equal(generated.ok, true)
+
+    const preview = JSON.parse((await runGgr(['capability-profile', 'migrate'], { cwd, env })).stdout)
+    assert.equal(preview.ok, true)
+    assert.equal(preview.action, 'migrate')
+    assert.equal(preview.dryRun, true)
+    assert.equal(preview.wouldMigrate, true)
+    assert.equal(preview.reasonCode, 'MIGRATION_CONFIRMATION_REQUIRED')
+    assert.equal(fs.existsSync(path.join(runtimeHome, 'data', 'candidate-capability-profile.json')), false)
+
+    const committed = JSON.parse((await runGgr(['capability-profile', 'migrate', '--confirm'], { cwd, env })).stdout)
+    assert.equal(committed.ok, true)
+    assert.equal(committed.dryRun, false)
+    assert.equal(committed.migrated, true)
+    assert.equal(committed.reasonCode, null)
+    assert.equal(fs.existsSync(path.join(runtimeHome, 'data', 'candidate-capability-profile.json')), true)
+  })
 })
 
 async function runGgr (args, { cwd = path.dirname(ggrPath), env = {} } = {}) {

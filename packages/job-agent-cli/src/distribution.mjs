@@ -38,6 +38,7 @@ export function runDoctor (runtimeContext, { requireBrowser = false } = {}) {
   const sidecar = diagnoseSidecar(runtimeContext, installation)
   const browser = diagnoseBrowser(runtimeContext)
   const bossSession = diagnoseBossSession(runtimeContext)
+  const data = diagnoseData(runtimeContext)
   const installationReady = installation.ready && sidecar.ready
   const browserReady = browser.ready && bossSession.ready
   const ok = installationReady && (!requireBrowser || browserReady)
@@ -66,6 +67,42 @@ export function runDoctor (runtimeContext, { requireBrowser = false } = {}) {
       sidecar,
       browser,
       bossSession,
+      data,
+    },
+  }
+}
+
+function diagnoseData (runtimeContext) {
+  const primaryPath = path.join(runtimeContext.dataRoot, 'candidate-capability-profile.json')
+  const legacyPath = runtimeContext.legacyStorageRoot
+    ? path.join(runtimeContext.legacyStorageRoot, 'candidate-capability-profile.json')
+    : null
+  const primaryExists = isFile(primaryPath)
+  const legacyExists = isFile(legacyPath)
+  const migrationAvailable = legacyExists && !primaryExists
+
+  return {
+    ready: true,
+    reasonCode: null,
+    capabilityProfile: {
+      primary: {
+        path: primaryPath,
+        exists: primaryExists,
+      },
+      legacy: {
+        path: legacyPath,
+        exists: legacyExists,
+      },
+      migration: {
+        available: migrationAvailable,
+        sourcePath: migrationAvailable ? legacyPath : null,
+        targetPath: primaryPath,
+        reasonCode: migrationAvailable
+          ? 'LEGACY_DATA_AVAILABLE'
+          : primaryExists
+            ? 'PRIMARY_DATA_PRESENT'
+            : 'LEGACY_DATA_NOT_FOUND',
+      },
     },
   }
 }
@@ -414,12 +451,22 @@ function publicRuntimeContext (runtimeContext) {
     runtimeHome: runtimeContext.runtimeHome,
     configRoot: runtimeContext.configRoot,
     browserRoot: runtimeContext.browserRoot,
+    legacyStorageRoot: runtimeContext.legacyStorageRoot,
     dataRoot: runtimeContext.dataRoot,
     artifactRoot: runtimeContext.artifactRoot,
     auditRoot: runtimeContext.auditRoot,
     tokenRoot: runtimeContext.tokenRoot,
     tempRoot: runtimeContext.tempRoot,
     installManifestPath: runtimeContext.installManifestPath || null,
+  }
+}
+
+function isFile (filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return false
+  try {
+    return fs.statSync(filePath).isFile()
+  } catch {
+    return false
   }
 }
 

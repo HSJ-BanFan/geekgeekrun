@@ -63,6 +63,90 @@ test('buildOrRefreshCapabilityProfile writes a fresh non-sensitive cache', async
   })
 })
 
+test('inspectCapabilityProfileCache reads a fresh legacy cache without mutating the new data root', async () => {
+  await withTempRuntime(async ({ dataDir, storageDir, resume, bossConfig }) => {
+    const { buildCandidateProfile } = await import(`./candidate-profile.mjs?test=${Date.now()}-legacy-read`)
+    const {
+      buildOrRefreshCapabilityProfile,
+      inspectCapabilityProfileCache,
+    } = await import(`./capability-profile.mjs?test=${Date.now()}-legacy-read`)
+
+    const candidateProfile = buildCandidateProfile(bossConfig, { resume })
+    const generated = await buildOrRefreshCapabilityProfile({
+      bossConfig,
+      candidateProfile,
+      llmConfig: enabledFakeLlmConfig(),
+      storageDir,
+      generateProfile: async () => safeGeneratedProfile(),
+    })
+    assert.equal(generated.ok, true)
+
+    const status = inspectCapabilityProfileCache({
+      bossConfig,
+      candidateProfile,
+      storageDir: dataDir,
+      legacyStorageDir: storageDir,
+    })
+
+    assert.equal(status.exists, true)
+    assert.equal(status.fresh, true)
+    assert.equal(status.source, 'legacy-storage')
+    assert.equal(status.cacheFilePath, path.join(dataDir, 'candidate-capability-profile.json'))
+    assert.equal(status.sourceCacheFilePath, path.join(storageDir, 'candidate-capability-profile.json'))
+    assert.equal(status.migration.available, true)
+    assert.equal(fs.existsSync(path.join(dataDir, 'candidate-capability-profile.json')), false)
+    assert.equal(status.summary.targetRoleDirection, 'Python backend and AI agent roles')
+  })
+})
+
+test('legacy capability cache migration is dry-run by default and atomic only with confirmation', async () => {
+  await withTempRuntime(async ({ dataDir, storageDir, resume, bossConfig }) => {
+    const { buildCandidateProfile } = await import(`./candidate-profile.mjs?test=${Date.now()}-legacy-migrate`)
+    const {
+      buildOrRefreshCapabilityProfile,
+      migrateCapabilityProfileCache,
+    } = await import(`./capability-profile.mjs?test=${Date.now()}-legacy-migrate`)
+
+    const candidateProfile = buildCandidateProfile(bossConfig, { resume })
+    const generated = await buildOrRefreshCapabilityProfile({
+      bossConfig,
+      candidateProfile,
+      llmConfig: enabledFakeLlmConfig(),
+      storageDir,
+      generateProfile: async () => safeGeneratedProfile(),
+    })
+    assert.equal(generated.ok, true)
+
+    const preview = migrateCapabilityProfileCache({
+      bossConfig,
+      candidateProfile,
+      storageDir: dataDir,
+      legacyStorageDir: storageDir,
+    })
+    assert.equal(preview.ok, true)
+    assert.equal(preview.dryRun, true)
+    assert.equal(preview.wouldMigrate, true)
+    assert.equal(preview.migrated, false)
+    assert.equal(preview.reasonCode, 'MIGRATION_CONFIRMATION_REQUIRED')
+    assert.equal(fs.existsSync(path.join(dataDir, 'candidate-capability-profile.json')), false)
+
+    const committed = migrateCapabilityProfileCache({
+      bossConfig,
+      candidateProfile,
+      storageDir: dataDir,
+      legacyStorageDir: storageDir,
+      confirm: true,
+    })
+    assert.equal(committed.ok, true)
+    assert.equal(committed.dryRun, false)
+    assert.equal(committed.wouldMigrate, true)
+    assert.equal(committed.migrated, true)
+    assert.equal(committed.reasonCode, null)
+    assert.equal(fs.existsSync(path.join(dataDir, 'candidate-capability-profile.json')), true)
+    assert.equal(fs.existsSync(path.join(storageDir, 'candidate-capability-profile.json')), true)
+  })
+})
+
 test('buildOrRefreshCapabilityProfile accepts a single string framing boundary from LLM output', async () => {
   await withTempRuntime(async ({ storageDir, resume, bossConfig }) => {
     const { buildCandidateProfile } = await import(`./candidate-profile.mjs?test=${Date.now()}-string-boundary`)
@@ -259,6 +343,8 @@ test('snapshot reports capability cache status without resume canaries', async (
     assert.equal(output.ok, true)
     assert.equal(output.capabilityProfile.exists, true)
     assert.equal(output.capabilityProfile.fresh, true)
+    assert.equal(output.capabilityProfile.source, 'legacy-storage')
+    assert.equal(output.capabilityProfile.migration.available, true)
     assert.equal(output.capabilityProfile.summary.targetRoleDirection, 'Python backend and AI agent roles')
     assertCanariesAbsent(stdout, canaries)
   })
@@ -309,8 +395,10 @@ async function withTempRuntime (callback) {
     process.env.USERPROFILE = tempHome
     const configDir = path.join(tempHome, '.geekgeekrun', 'config')
     const storageDir = path.join(tempHome, '.geekgeekrun', 'storage')
+    const dataDir = path.join(tempHome, '.geekgeekrun', 'data')
     fs.mkdirSync(configDir, { recursive: true })
     fs.mkdirSync(storageDir, { recursive: true })
+    fs.mkdirSync(dataDir, { recursive: true })
 
     const bossConfig = {
       expectJobNameRegExpStr: 'Python|AI|后端',
@@ -365,7 +453,7 @@ async function withTempRuntime (callback) {
     }
     fs.writeFileSync(path.join(configDir, 'resumes.json'), JSON.stringify([resume]))
 
-    return await callback({ tempHome, storageDir, resume, canaries, bossConfig })
+    return await callback({ tempHome, storageDir, dataDir, resume, canaries, bossConfig })
   } finally {
     if (originalHome === undefined) delete process.env.HOME
     else process.env.HOME = originalHome
