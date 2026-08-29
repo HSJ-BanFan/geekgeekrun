@@ -122,33 +122,45 @@ export function inspectCapabilityProfileCache ({
         targetPath: resolvedCachePath,
         fresh: false,
         valid: false,
+        validationReason: primaryRead.exists && primaryRead.invalid
+          ? 'CACHE_INVALID'
+          : legacyRead.exists && legacyRead.invalid
+            ? 'CACHE_INVALID'
+            : null,
       }),
     }
   }
 
-  const reasons = getStaleReasons({
-    cache,
-    currentSourceFingerprints,
-    schemaVersion,
-    promptVersion,
-  })
+  const validation = validateCapabilityProfileCache(cache, { bossConfig, candidateProfile })
+  const reasons = [
+    ...validation.reasons,
+    ...getStaleReasons({
+      cache,
+      currentSourceFingerprints,
+      schemaVersion,
+      promptVersion,
+    }),
+  ]
+  const fresh = validation.valid && reasons.length === 0
+  const summary = validation.valid ? summarizeCapabilityProfileCache(cache) : null
 
   return {
-    exists: true,
-    fresh: reasons.length === 0,
+    exists: validation.valid,
+    fresh,
     reasons,
     cacheFilePath: resolvedCachePath,
     source,
     sourceCacheFilePath,
     currentMetadata,
     metadata: summarizeCacheMetadata(cache),
-    summary: summarizeCapabilityProfileCache(cache),
+    summary,
     migration: buildMigrationStatus({
       source,
       sourceCacheFilePath,
       targetPath: resolvedCachePath,
-      fresh: reasons.length === 0 && Boolean(summarizeCapabilityProfileCache(cache)),
-      valid: true,
+      fresh,
+      valid: validation.valid,
+      validationReason: validation.reasonCode,
     }),
   }
 }
@@ -211,9 +223,7 @@ export function migrateCapabilityProfileCache ({
     return {
       ok: true,
       ...baseResult,
-      reasonCode: status.reasons.includes('legacy_cache_invalid')
-        ? 'LEGACY_CACHE_INVALID'
-        : 'LEGACY_DATA_NOT_FOUND',
+      reasonCode: status.migration.reasonCode,
     }
   }
 
@@ -221,20 +231,17 @@ export function migrateCapabilityProfileCache ({
     return {
       ok: false,
       ...baseResult,
-      reasonCode: status.reasons.includes('legacy_cache_invalid')
-        ? 'LEGACY_CACHE_INVALID'
-        : 'LEGACY_CACHE_NOT_FRESH',
+      reasonCode: status.migration.reasonCode,
     }
   }
 
   const cache = readCapabilityProfileCache({ cacheFilePath: status.sourceCacheFilePath })
-  const sensitiveLeak = findSensitiveLeak(cache, { bossConfig, candidateProfile })
-  if (sensitiveLeak) {
+  const validation = validateCapabilityProfileCache(cache, { bossConfig, candidateProfile })
+  if (!validation.valid) {
     return {
       ok: false,
       ...baseResult,
-      reasonCode: 'LEGACY_CACHE_SENSITIVE_OUTPUT',
-      error: `Legacy Candidate Capability Profile contains sensitive source material: ${sensitiveLeak.kind}`,
+      reasonCode: migrationValidationReason(validation.reasonCode),
     }
   }
 
@@ -287,6 +294,111 @@ export function migrateCapabilityProfileCache ({
     reasonCode: migratedStatus.source === 'data' && migratedStatus.fresh
       ? null
       : 'CAPABILITY_PROFILE_MIGRATION_FAILED',
+  }
+}
+
+/*
+ * Keep cache validation in the inspection seam.  Doctor, snapshot, refresh,
+ * and migration all consume this state so a file cannot be advertised as
+ * usable by one command and rejected by another.
+ */
+function validateCapabilityProfileCache (cache, { bossConfig = {}, candidateProfile = null } = {}) {
+  const shapeErrors = validatePersistedProfileShape(cache)
+  if (shapeErrors.length) {
+    return {
+      valid: false,
+      reasons: ['cache_schema_invalid'],
+      reasonCode: 'CACHE_SCHEMA_INVALID',
+    }
+  }
+
+  const sensitiveLeak = findSensitiveLeak(cache, { bossConfig, candidateProfile })
+  if (sensitiveLeak) {
+    return {
+      valid: false,
+      reasons: ['cache_sensitive_output'],
+      reasonCode: 'CACHE_SENSITIVE_OUTPUT',
+    }
+  }
+
+  return { valid: true, reasons: [], reasonCode: null }
+}
+
+function validatePersistedProfileShape (cache) {
+  const errors = []
+  if (!isRecord(cache)) return ['cache']
+  if (typeof cache.schemaVersion !== 'string' || !cache.schemaVersion.trim()) errors.push('schemaVersion')
+  if (typeof cache.promptVersion !== 'string' || !cache.promptVersion.trim()) errors.push('promptVersion')
+  if (cache.generatedAt !== undefined && typeof cache.generatedAt !== 'string') errors.push('generatedAt')
+  if (!isRecord(cache.sourceFingerprints)) errors.push('sourceFingerprints')
+  else {
+    for (const key of ['resumeDerivedInput', 'targetRoleIntent', 'userRequirements', 'greetingRules', 'candidateTarget']) {
+      if (typeof cache.sourceFingerprints[key] !== 'string' || !cache.sourceFingerprints[key].trim()) {
+        errors.push(`sourceFingerprints.${key}`)
+      }
+    }
+  }
+  if (!isRecord(cache.sourceSummary)) errors.push('sourceSummary')
+  if (!isRecord(cache.profile)) {
+    errors.push('profile')
+    return errors
+  }
+
+  if (!Array.isArray(cache.profile.demonstratedAbilities) || !cache.profile.demonstratedAbilities.length) {
+    errors.push('profile.demonstratedAbilities')
+  } else if (cache.profile.demonstratedAbilities.some(item =>
+    !isRecord(item) || !hasText(item.ability) || !hasText(item.evidenceSummary)
+  )) {
+    errors.push('profile.demonstratedAbilities.items')
+  }
+  for (const field of ['supportingEvidenceSummaries', 'transferableStrengths', 'gaps', 'framingBoundaries']) {
+    if (!Array.isArray(cache.profile[field]) || !cache.profile[field].length) {
+      errors.push(`profile.${field}`)
+    } else if (cache.profile[field].some(item => !hasText(item))) {
+      errors.push(`profile.${field}.items`)
+    }
+  }
+  if (!hasText(cache.profile.targetRoleDirection)) errors.push('profile.targetRoleDirection')
+  return errors
+}
+
+function hasText (value) {
+  return typeof value === 'string' && Boolean(value.trim())
+}
+
+function migrationValidationReason (reasonCode) {
+  switch (reasonCode) {
+    case 'CACHE_SCHEMA_INVALID':
+      return 'LEGACY_CACHE_SCHEMA_INVALID'
+    case 'CACHE_SENSITIVE_OUTPUT':
+      return 'LEGACY_CACHE_SENSITIVE_OUTPUT'
+    default:
+      return 'LEGACY_CACHE_INVALID'
+  }
+}
+
+function buildMigrationStatus ({
+  source,
+  sourceCacheFilePath,
+  targetPath,
+  fresh,
+  valid,
+  validationReason,
+}) {
+  const legacy = source === 'legacy-storage'
+  return {
+    available: legacy && valid && fresh,
+    sourcePath: legacy ? sourceCacheFilePath : null,
+    targetPath,
+    reasonCode: legacy
+      ? !valid
+        ? migrationValidationReason(validationReason)
+        : fresh
+          ? 'LEGACY_DATA_AVAILABLE'
+          : 'LEGACY_CACHE_NOT_FRESH'
+      : source === 'data'
+        ? 'PRIMARY_DATA_PRESENT'
+        : 'LEGACY_DATA_NOT_FOUND',
   }
 }
 
@@ -543,6 +655,7 @@ function getStaleReasons ({
   if (cache.schemaVersion !== schemaVersion) reasons.push('schema_version_changed')
   if (cache.promptVersion !== promptVersion) reasons.push('prompt_version_changed')
   if (!cache.generatedAt) reasons.push('generated_time_missing')
+  else if (Number.isNaN(Date.parse(cache.generatedAt))) reasons.push('generated_time_invalid')
   for (const [key, value] of Object.entries(currentSourceFingerprints)) {
     if (cache.sourceFingerprints?.[key] !== value) {
       reasons.push(`source_fingerprint_mismatch:${key}`)
@@ -557,30 +670,6 @@ function summarizeCacheMetadata (cache) {
     promptVersion: cache.promptVersion ?? '',
     generatedAt: cache.generatedAt ?? '',
     sourceFingerprints: cache.sourceFingerprints ?? {},
-  }
-}
-
-function buildMigrationStatus ({
-  source,
-  sourceCacheFilePath,
-  targetPath,
-  fresh,
-  valid,
-}) {
-  const legacy = source === 'legacy-storage'
-  return {
-    available: legacy && valid && fresh,
-    sourcePath: legacy ? sourceCacheFilePath : null,
-    targetPath,
-    reasonCode: legacy
-      ? !valid
-        ? 'LEGACY_CACHE_INVALID'
-        : fresh
-          ? 'LEGACY_DATA_AVAILABLE'
-          : 'LEGACY_CACHE_NOT_FRESH'
-      : source === 'data'
-        ? 'PRIMARY_DATA_PRESENT'
-        : 'LEGACY_DATA_NOT_FOUND',
   }
 }
 
@@ -723,6 +812,11 @@ function validateCapabilityProfile (profile) {
 
 function findSensitiveLeak (value, { bossConfig = {}, candidateProfile = null } = {}) {
   const outputStrings = collectStrings(value)
+  for (const output of outputStrings) {
+    const intrinsicFragment = extractSensitiveFragments(output)
+      .find(fragment => fragment.kind !== 'phone')
+    if (intrinsicFragment) return intrinsicFragment
+  }
   const sensitiveSources = collectSensitiveSources({ bossConfig, candidateProfile })
   for (const source of sensitiveSources) {
     if (!source.value) continue

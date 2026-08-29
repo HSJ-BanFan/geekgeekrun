@@ -19,7 +19,9 @@
 | `ggr-sidecar version` | Direct sidecar compatibility diagnostic. |
 | `ggr agent version` | Verify canonical `ggr` dispatch to the installed sidecar. |
 
-`ggr doctor` reports whether the installed data root contains the Candidate Capability Profile and whether a legacy desktop cache is available for migration. Preview that migration without writing with `ggr capability-profile migrate`; copy it into the installed data root only with `ggr capability-profile migrate --confirm`. The legacy cache is retained after migration.
+`ggr doctor` reports whether the installed data root contains the Candidate Capability Profile and whether a legacy desktop cache passes the same schema, freshness, and redaction checks used by migration. Malformed, stale, incomplete, or sensitive legacy caches are reported as non-migratable. Preview that migration without writing with `ggr capability-profile migrate`; copy it into the installed data root only with `ggr capability-profile migrate --confirm`. The legacy cache is retained after migration.
+
+Legacy desktop storage is a read-only compatibility source for existing Audit Records, artifacts, and authorization tokens when the new runtime data file is absent. New writes use the data root; issuing or consuming a token also carries the read store forward into the new token path without deleting the legacy source.
 
 ## Browser setup
 
@@ -71,6 +73,7 @@ ggr extract-job --from-browser [--recall-keyword <value>] [--city <code>]
 ggr evaluate-job --job <file> [--llm]
 ggr greeting-preview --job <file>
 ggr audit-log [--event <file>]
+ggr audit-log --read
 ggr authorization-token issue|inspect|consume ...
 ggr authorized-action ...
 ggr run-once ...

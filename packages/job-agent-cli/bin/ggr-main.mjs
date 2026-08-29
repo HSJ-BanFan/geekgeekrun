@@ -40,10 +40,10 @@ import {
   sendGreetingToMostRecentChat,
   startChatOnCurrentJob,
 } from '../src/browser-actions.mjs'
-import { appendAuditLog, buildAuditRecord, createRunId } from '../src/audit-log.mjs'
+import { appendAuditLog, buildAuditRecord, createRunId, readAuditLog } from '../src/audit-log.mjs'
 
 const argv = minimist(process.argv.slice(2), {
-  boolean: ['from-browser', 'headless', 'llm', 'confirm', 'refresh', 'include-jd', 'analyze', 'plan-only', 'allow-remote-cdp'],
+  boolean: ['from-browser', 'headless', 'llm', 'confirm', 'refresh', 'include-jd', 'analyze', 'plan-only', 'allow-remote-cdp', 'read'],
   string: [
     'job',
     'title',
@@ -262,6 +262,13 @@ async function nextJob (argv) {
 }
 
 async function auditLog (argv) {
+  if (argv.read) {
+    return {
+      ok: true,
+      command: 'audit-log',
+      result: readAuditLog({ auditFile: argv['audit-file'] }),
+    }
+  }
   const entry = argv.event
     ? readJsonFile(argv.event)
     : buildAuditRecord({

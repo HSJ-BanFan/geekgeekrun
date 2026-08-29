@@ -33,12 +33,15 @@ export function versionReport (runtimeContext) {
   }
 }
 
-export function runDoctor (runtimeContext, { requireBrowser = false } = {}) {
+export function runDoctor (runtimeContext, {
+  requireBrowser = false,
+  capabilityProfileStatus = null,
+} = {}) {
   const installation = diagnoseInstallation(runtimeContext)
   const sidecar = diagnoseSidecar(runtimeContext, installation)
   const browser = diagnoseBrowser(runtimeContext)
   const bossSession = diagnoseBossSession(runtimeContext)
-  const data = diagnoseData(runtimeContext)
+  const data = diagnoseData(runtimeContext, capabilityProfileStatus)
   const installationReady = installation.ready && sidecar.ready
   const browserReady = browser.ready && bossSession.ready
   const ok = installationReady && (!requireBrowser || browserReady)
@@ -72,14 +75,32 @@ export function runDoctor (runtimeContext, { requireBrowser = false } = {}) {
   }
 }
 
-function diagnoseData (runtimeContext) {
+function diagnoseData (runtimeContext, capabilityProfileStatus) {
   const primaryPath = path.join(runtimeContext.dataRoot, 'candidate-capability-profile.json')
   const legacyPath = runtimeContext.legacyStorageRoot
     ? path.join(runtimeContext.legacyStorageRoot, 'candidate-capability-profile.json')
     : null
   const primaryExists = isFile(primaryPath)
   const legacyExists = isFile(legacyPath)
-  const migrationAvailable = legacyExists && !primaryExists
+  const migration = capabilityProfileStatus
+    ? {
+        available: legacyExists && !primaryExists && capabilityProfileStatus.migration.available,
+        sourcePath: legacyExists && !primaryExists && capabilityProfileStatus.migration.available
+          ? legacyPath
+          : null,
+        targetPath: primaryPath,
+        reasonCode: capabilityProfileStatus.migration.reasonCode,
+      }
+    : {
+        available: false,
+        sourcePath: null,
+        targetPath: primaryPath,
+        reasonCode: legacyExists && !primaryExists
+          ? 'LEGACY_PROFILE_STATUS_UNAVAILABLE'
+          : primaryExists
+            ? 'PRIMARY_DATA_PRESENT'
+            : 'LEGACY_DATA_NOT_FOUND',
+      }
 
   return {
     ready: true,
@@ -93,16 +114,7 @@ function diagnoseData (runtimeContext) {
         path: legacyPath,
         exists: legacyExists,
       },
-      migration: {
-        available: migrationAvailable,
-        sourcePath: migrationAvailable ? legacyPath : null,
-        targetPath: primaryPath,
-        reasonCode: migrationAvailable
-          ? 'LEGACY_DATA_AVAILABLE'
-          : primaryExists
-            ? 'PRIMARY_DATA_PRESENT'
-            : 'LEGACY_DATA_NOT_FOUND',
-      },
+      migration,
     },
   }
 }

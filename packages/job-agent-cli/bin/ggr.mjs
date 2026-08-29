@@ -35,7 +35,11 @@ async function main () {
     return
   }
   if (command === 'doctor') {
-    finish(runDoctor(runtimeContext, { requireBrowser: argv['require-browser'] }))
+    const capabilityProfileStatus = await inspectCapabilityProfileStatus()
+    finish(runDoctor(runtimeContext, {
+      requireBrowser: argv['require-browser'],
+      capabilityProfileStatus,
+    }))
     return
   }
   if (command === 'config') {
@@ -84,6 +88,20 @@ async function main () {
     return
   }
   await import('./ggr-main.mjs')
+}
+
+async function inspectCapabilityProfileStatus () {
+  const [{ loadRuntimeConfig }, { buildCandidateProfile }, { inspectCapabilityProfileCache }] = await Promise.all([
+    import('../src/config.mjs'),
+    import('../src/candidate-profile.mjs'),
+    import('../src/capability-profile.mjs'),
+  ])
+  const { boss } = loadRuntimeConfig()
+  const candidateProfile = buildCandidateProfile(boss)
+  return inspectCapabilityProfileCache({
+    bossConfig: boss,
+    candidateProfile,
+  })
 }
 
 function finish (result) {

@@ -147,6 +147,92 @@ test('legacy capability cache migration is dry-run by default and atomic only wi
   })
 })
 
+test('inspect and migration reject incomplete or sensitive legacy capability profiles', async () => {
+  await withTempRuntime(async ({ dataDir, storageDir, resume, bossConfig, canaries }) => {
+    const { buildCandidateProfile } = await import(`./candidate-profile.mjs?test=${Date.now()}-legacy-validation`)
+    const {
+      buildOrRefreshCapabilityProfile,
+      inspectCapabilityProfileCache,
+      migrateCapabilityProfileCache,
+    } = await import(`./capability-profile.mjs?test=${Date.now()}-legacy-validation`)
+
+    const candidateProfile = buildCandidateProfile(bossConfig, { resume })
+    const generated = await buildOrRefreshCapabilityProfile({
+      bossConfig,
+      candidateProfile,
+      llmConfig: enabledFakeLlmConfig(),
+      storageDir,
+      generateProfile: async () => safeGeneratedProfile(),
+    })
+    assert.equal(generated.ok, true)
+    const cachePath = path.join(storageDir, 'candidate-capability-profile.json')
+
+    const incompleteCache = JSON.parse(fs.readFileSync(cachePath, 'utf8'))
+    incompleteCache.profile = {}
+    fs.writeFileSync(cachePath, `${JSON.stringify(incompleteCache, null, 2)}\n`)
+
+    const incompleteStatus = inspectCapabilityProfileCache({
+      bossConfig,
+      candidateProfile,
+      storageDir: dataDir,
+      legacyStorageDir: storageDir,
+    })
+    assert.equal(incompleteStatus.fresh, false)
+    assert.equal(incompleteStatus.migration.available, false)
+    assert.equal(incompleteStatus.migration.reasonCode, 'LEGACY_CACHE_SCHEMA_INVALID')
+    assert.equal(incompleteStatus.summary, null)
+    assert.doesNotMatch(JSON.stringify(incompleteStatus), /PRIVATE_RESUME_CANARY|private-person@example\.com/)
+
+    const rejectedIncomplete = migrateCapabilityProfileCache({
+      bossConfig,
+      candidateProfile,
+      storageDir: dataDir,
+      legacyStorageDir: storageDir,
+      confirm: true,
+    })
+    assert.equal(rejectedIncomplete.ok, false)
+    assert.equal(rejectedIncomplete.reasonCode, 'LEGACY_CACHE_SCHEMA_INVALID')
+    assert.equal(fs.existsSync(path.join(dataDir, 'candidate-capability-profile.json')), false)
+
+    const refreshed = await buildOrRefreshCapabilityProfile({
+      bossConfig,
+      candidateProfile,
+      llmConfig: enabledFakeLlmConfig(),
+      storageDir,
+      forceRefresh: true,
+      generateProfile: async () => safeGeneratedProfile(),
+    })
+    assert.equal(refreshed.ok, true)
+
+    const sensitiveCache = JSON.parse(fs.readFileSync(cachePath, 'utf8'))
+    sensitiveCache.profile.targetRoleDirection = canaries[1]
+    fs.writeFileSync(cachePath, `${JSON.stringify(sensitiveCache, null, 2)}\n`)
+
+    const sensitiveStatus = inspectCapabilityProfileCache({
+      bossConfig,
+      candidateProfile,
+      storageDir: dataDir,
+      legacyStorageDir: storageDir,
+    })
+    assert.equal(sensitiveStatus.fresh, false)
+    assert.equal(sensitiveStatus.migration.available, false)
+    assert.equal(sensitiveStatus.migration.reasonCode, 'LEGACY_CACHE_SENSITIVE_OUTPUT')
+    assert.equal(sensitiveStatus.summary, null)
+    assert.doesNotMatch(JSON.stringify(sensitiveStatus), /private-person@example\.com/)
+
+    const rejectedSensitive = migrateCapabilityProfileCache({
+      bossConfig,
+      candidateProfile,
+      storageDir: dataDir,
+      legacyStorageDir: storageDir,
+      confirm: true,
+    })
+    assert.equal(rejectedSensitive.ok, false)
+    assert.equal(rejectedSensitive.reasonCode, 'LEGACY_CACHE_SENSITIVE_OUTPUT')
+    assert.equal(fs.existsSync(path.join(dataDir, 'candidate-capability-profile.json')), false)
+  })
+})
+
 test('buildOrRefreshCapabilityProfile accepts a single string framing boundary from LLM output', async () => {
   await withTempRuntime(async ({ storageDir, resume, bossConfig }) => {
     const { buildCandidateProfile } = await import(`./candidate-profile.mjs?test=${Date.now()}-string-boundary`)

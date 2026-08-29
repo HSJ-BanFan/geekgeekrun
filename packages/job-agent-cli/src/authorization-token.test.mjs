@@ -12,6 +12,7 @@ import {
   issueAuthorizationToken,
   readAuthorizationTokenStore,
 } from './authorization-token.mjs'
+import { getRuntimeContext } from './runtime-context.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -225,6 +226,61 @@ test('CLI can issue and inspect authorization tokens as JSON', async () => {
     assert.equal(inspectOutput.reasonCode, 'TOKEN_VALID')
     assert.equal(JSON.stringify(inspectOutput).includes(sensitiveJob().jd), false)
   })
+})
+
+test('default authorization token reads legacy source storage before the data token store', () => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ggr-legacy-token-read-'))
+  const runtimeContext = getRuntimeContext({
+    env: { GGR_JOB_AGENT_MODE: '' },
+    homeDir: tempHome,
+  })
+  const legacyTokenFile = path.join(runtimeContext.legacyStorageRoot, 'job-agent-authorization-tokens.json')
+
+  try {
+    const issued = issueAuthorizationToken({
+      runId: 'run-legacy-token-1',
+      job: sensitiveJob(),
+      finalDecision: llmApplyDecision(),
+      ruleEvaluation: sensitiveRuleEvaluation(),
+      llmEvaluation: sensitiveLlmEvaluation(),
+      allowedActions: ['start_chat'],
+      ttlMs: 60000,
+      now: new Date('2026-07-07T10:00:00.000Z'),
+      tokenFile: legacyTokenFile,
+    })
+    assert.equal(issued.issued, true)
+
+    const store = readAuthorizationTokenStore({ runtimeContext })
+    assert.equal(store.source, 'legacy-storage')
+    assert.equal(store.sourceFilePath, legacyTokenFile)
+    assert.equal(store.tokens[0].tokenId, issued.token.tokenId)
+
+    const inspected = inspectAuthorizationToken({
+      runtimeContext,
+      tokenId: issued.token.tokenId,
+      now: new Date('2026-07-07T10:00:30.000Z'),
+      action: 'start_chat',
+    })
+    assert.equal(inspected.status, 'valid')
+    assert.equal(inspected.reasonCode, 'TOKEN_VALID')
+    assert.equal(inspected.sourceTokenFile, legacyTokenFile)
+    assert.equal(fs.existsSync(path.join(runtimeContext.tokenRoot, 'job-agent-authorization-tokens.json')), false)
+
+    const consumed = consumeAuthorizationToken({
+      runtimeContext,
+      tokenId: issued.token.tokenId,
+      now: new Date('2026-07-07T10:00:45.000Z'),
+      action: 'start_chat',
+    })
+    assert.equal(consumed.consumed, true)
+    const primaryTokenFile = path.join(runtimeContext.tokenRoot, 'job-agent-authorization-tokens.json')
+    assert.equal(fs.existsSync(primaryTokenFile), true)
+    assert.equal(readAuthorizationTokenStore({ runtimeContext }).source, 'data')
+    assert.equal(readAuthorizationTokenStore({ runtimeContext }).tokens[0].consumption.state, 'consumed')
+    assert.equal(fs.existsSync(legacyTokenFile), true)
+  } finally {
+    fs.rmSync(tempHome, { recursive: true, force: true })
+  }
 })
 
 function pickStatus (result) {
