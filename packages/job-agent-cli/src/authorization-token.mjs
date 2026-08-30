@@ -315,7 +315,14 @@ function isWellFormedTokenRecord (token) {
     token.allowedActions.length &&
     token.consumption &&
     typeof token.consumption.state === 'string' &&
-    typeof token.expiresAt === 'string'
+    ['unconsumed', 'consumed'].includes(token.consumption.state) &&
+    typeof token.issuedAt === 'string' &&
+    !Number.isNaN(Date.parse(token.issuedAt)) &&
+    typeof token.expiresAt === 'string' &&
+    !Number.isNaN(Date.parse(token.expiresAt)) &&
+    token.decisionEvidence &&
+    typeof token.decisionEvidence === 'object' &&
+    !Array.isArray(token.decisionEvidence)
   )
 }
 

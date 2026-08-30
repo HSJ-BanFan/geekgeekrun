@@ -23,6 +23,11 @@ const cacheKeys = new Set(['schemaVersion', 'promptVersion', 'generatedAt', 'sou
 const profileKeys = new Set(['demonstratedAbilities', 'supportingEvidenceSummaries', 'targetRoleDirection', 'transferableStrengths', 'gaps', 'framingBoundaries'])
 const abilityKeys = new Set(['ability', 'evidenceSummary'])
 const fingerprintKeys = new Set(['resumeDerivedInput', 'targetRoleIntent', 'userRequirements', 'greetingRules', 'candidateTarget'])
+const sourceSummaryKeys = new Set([
+  'resumeAvailable', 'expectedJob', 'workYearDesc', 'recallKeywordCount', 'intentSignalCount',
+  'resumeSignalCount', 'greetingRuleCount', 'titleRegexConfigured', 'typeRegexConfigured',
+  'descRegexConfigured', 'userRequirementFingerprint',
+])
 
 export function getCapabilityProfileCachePath ({
   storageDir,
@@ -345,6 +350,24 @@ function validatePersistedProfileShape (cache) {
     }
   }
   if (!isRecord(cache.sourceSummary)) errors.push('sourceSummary')
+  else {
+    for (const key of Object.keys(cache.sourceSummary)) if (!sourceSummaryKeys.has(key)) errors.push(`sourceSummary.${key}`)
+    if (typeof cache.sourceSummary.resumeAvailable !== 'boolean') errors.push('sourceSummary.resumeAvailable')
+    for (const key of ['expectedJob', 'workYearDesc']) {
+      if (typeof cache.sourceSummary[key] !== 'string' || cache.sourceSummary[key].length > (key === 'expectedJob' ? 120 : 80)) {
+        errors.push(`sourceSummary.${key}`)
+      }
+    }
+    for (const key of ['recallKeywordCount', 'intentSignalCount', 'resumeSignalCount', 'greetingRuleCount']) {
+      if (!Number.isInteger(cache.sourceSummary[key]) || cache.sourceSummary[key] < 0) errors.push(`sourceSummary.${key}`)
+    }
+    for (const key of ['titleRegexConfigured', 'typeRegexConfigured', 'descRegexConfigured']) {
+      if (typeof cache.sourceSummary[key] !== 'boolean') errors.push(`sourceSummary.${key}`)
+    }
+    if (!/^[a-f0-9]{64}$/.test(cache.sourceSummary.userRequirementFingerprint ?? '')) {
+      errors.push('sourceSummary.userRequirementFingerprint')
+    }
+  }
   if (!isRecord(cache.profile)) {
     errors.push('profile')
     return errors
@@ -828,7 +851,7 @@ function findSensitiveLeak (value, { bossConfig = {}, candidateProfile = null } 
   const outputStrings = collectStrings(value)
   for (const output of outputStrings) {
     const intrinsicFragment = extractSensitiveFragments(output)
-      .find(fragment => fragment.kind !== 'phone')
+      .find(fragment => fragment.kind !== 'phone' || !/^\d{4}-\d{2}-\d{2}$/.test(fragment.value))
     if (intrinsicFragment) return intrinsicFragment
   }
   const sensitiveSources = collectSensitiveSources({ bossConfig, candidateProfile })
