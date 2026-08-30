@@ -187,11 +187,55 @@ export function readAuthorizationTokenStore ({ tokenFile, runtimeContext } = {})
     return { version: storeVersion, tokens: [], source: null, sourceFilePath: null }
   }
   const parsed = JSON.parse(fs.readFileSync(candidate.path, 'utf8'))
+  const tokens = Array.isArray(parsed?.tokens) ? parsed.tokens.map(normalizePersistedToken).filter(Boolean) : []
   return {
     version: parsed?.version === storeVersion ? parsed.version : storeVersion,
-    tokens: Array.isArray(parsed?.tokens) ? parsed.tokens : [],
+    tokens,
     source: candidate.source,
     sourceFilePath: candidate.path,
+  }
+}
+
+function normalizePersistedToken (token) {
+  if (!isWellFormedTokenRecord(token)) return null
+  const normalized = {
+    tokenId: safeTokenString(token.tokenId, 160),
+    tokenType,
+    issuedAt: safeTokenString(token.issuedAt, 64),
+    expiresAt: safeTokenString(token.expiresAt, 64),
+    runId: safeTokenString(token.runId, 160),
+    jobId: safeTokenString(token.jobId, 160),
+    allowedActions: normalizeAllowedActions(token.allowedActions),
+    consumption: {
+      state: token.consumption.state === 'consumed' ? 'consumed' : 'unconsumed',
+      consumedAt: token.consumption.consumedAt == null ? null : safeTokenString(token.consumption.consumedAt, 64),
+      consumedByAction: token.consumption.consumedByAction == null ? null : safeTokenString(token.consumption.consumedByAction, 160),
+    },
+    decisionEvidence: normalizePersistedEvidence(token.decisionEvidence),
+  }
+  return normalized.allowedActions.length && normalized.runId && normalized.jobId ? normalized : null
+}
+
+function safeTokenString (value, maxLength) {
+  const text = String(value ?? '').trim()
+  return text.length <= maxLength ? text : text.slice(0, maxLength)
+}
+
+function normalizePersistedEvidence (evidence) {
+  if (!evidence || typeof evidence !== 'object') return null
+  return {
+    job: evidence.job && typeof evidence.job === 'object' ? {
+      jobId: safeString(evidence.job.jobId, 120), title: safeString(evidence.job.title, 120),
+      company: safeString(evidence.job.company, 120), city: safeString(evidence.job.city, 80),
+      salary: safeString(evidence.job.salary, 80), experience: safeString(evidence.job.experience, 80),
+      degree: safeString(evidence.job.degree, 80), labels: safeStringList(evidence.job.labels, listLimit, 80),
+      jdSummary: safeString(evidence.job.jdSummary, summaryMaxLength), jdEvidenceSnippets: summarizeEvidenceList(evidence.job.jdEvidenceSnippets),
+      jdOriginalCharacterCount: safeNumber(evidence.job.jdOriginalCharacterCount), jdOmittedCharacterCount: safeNumber(evidence.job.jdOmittedCharacterCount),
+      recallKeyword: safeString(evidence.job.recallKeyword, 120), bossName: safeString(evidence.job.bossName, 80), bossTitle: safeString(evidence.job.bossTitle, 80),
+    } : null,
+    finalDecision: evidence.finalDecision && typeof evidence.finalDecision === 'object' ? summarizeFinalDecision(evidence.finalDecision) : null,
+    ruleEvaluation: evidence.ruleEvaluation && typeof evidence.ruleEvaluation === 'object' ? summarizeRuleEvaluation(evidence.ruleEvaluation) : null,
+    llmEvaluation: evidence.llmEvaluation && typeof evidence.llmEvaluation === 'object' ? summarizeLlmEvaluation(evidence.llmEvaluation) : null,
   }
 }
 

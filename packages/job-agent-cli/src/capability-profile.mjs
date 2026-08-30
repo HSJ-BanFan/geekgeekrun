@@ -19,6 +19,10 @@ const cacheFileName = 'candidate-capability-profile.json'
 const listLimit = 12
 const summaryListLimit = 8
 const summaryTextLimit = 320
+const cacheKeys = new Set(['schemaVersion', 'promptVersion', 'generatedAt', 'sourceFingerprints', 'sourceSummary', 'profile'])
+const profileKeys = new Set(['demonstratedAbilities', 'supportingEvidenceSummaries', 'targetRoleDirection', 'transferableStrengths', 'gaps', 'framingBoundaries'])
+const abilityKeys = new Set(['ability', 'evidenceSummary'])
+const fingerprintKeys = new Set(['resumeDerivedInput', 'targetRoleIntent', 'userRequirements', 'greetingRules', 'candidateTarget'])
 
 export function getCapabilityProfileCachePath ({
   storageDir,
@@ -327,13 +331,15 @@ function validateCapabilityProfileCache (cache, { bossConfig = {}, candidateProf
 function validatePersistedProfileShape (cache) {
   const errors = []
   if (!isRecord(cache)) return ['cache']
+  for (const key of Object.keys(cache)) if (!cacheKeys.has(key)) errors.push(`cache.${key}`)
   if (typeof cache.schemaVersion !== 'string' || !cache.schemaVersion.trim()) errors.push('schemaVersion')
   if (typeof cache.promptVersion !== 'string' || !cache.promptVersion.trim()) errors.push('promptVersion')
   if (cache.generatedAt !== undefined && typeof cache.generatedAt !== 'string') errors.push('generatedAt')
   if (!isRecord(cache.sourceFingerprints)) errors.push('sourceFingerprints')
   else {
-    for (const key of ['resumeDerivedInput', 'targetRoleIntent', 'userRequirements', 'greetingRules', 'candidateTarget']) {
-      if (typeof cache.sourceFingerprints[key] !== 'string' || !cache.sourceFingerprints[key].trim()) {
+    for (const key of Object.keys(cache.sourceFingerprints)) if (!fingerprintKeys.has(key)) errors.push(`sourceFingerprints.${key}`)
+    for (const key of fingerprintKeys) {
+      if (!boundedText(cache.sourceFingerprints[key], 128)) {
         errors.push(`sourceFingerprints.${key}`)
       }
     }
@@ -343,23 +349,29 @@ function validatePersistedProfileShape (cache) {
     errors.push('profile')
     return errors
   }
+  for (const key of Object.keys(cache.profile)) if (!profileKeys.has(key)) errors.push(`profile.${key}`)
 
   if (!Array.isArray(cache.profile.demonstratedAbilities) || !cache.profile.demonstratedAbilities.length) {
     errors.push('profile.demonstratedAbilities')
   } else if (cache.profile.demonstratedAbilities.some(item =>
-    !isRecord(item) || !hasText(item.ability) || !hasText(item.evidenceSummary)
+    !isRecord(item) || Object.keys(item).some(key => !abilityKeys.has(key)) ||
+    !boundedText(item.ability, 160) || !boundedText(item.evidenceSummary, summaryTextLimit)
   )) {
     errors.push('profile.demonstratedAbilities.items')
   }
   for (const field of ['supportingEvidenceSummaries', 'transferableStrengths', 'gaps', 'framingBoundaries']) {
     if (!Array.isArray(cache.profile[field]) || !cache.profile[field].length) {
       errors.push(`profile.${field}`)
-    } else if (cache.profile[field].some(item => !hasText(item))) {
+    } else if (cache.profile[field].some(item => !boundedText(item, summaryTextLimit))) {
       errors.push(`profile.${field}.items`)
     }
   }
-  if (!hasText(cache.profile.targetRoleDirection)) errors.push('profile.targetRoleDirection')
+  if (!boundedText(cache.profile.targetRoleDirection, summaryTextLimit)) errors.push('profile.targetRoleDirection')
   return errors
+}
+
+function boundedText (value, maxLength) {
+  return hasText(value) && value.length <= maxLength
 }
 
 function hasText (value) {
@@ -669,7 +681,9 @@ function summarizeCacheMetadata (cache) {
     schemaVersion: cache.schemaVersion ?? '',
     promptVersion: cache.promptVersion ?? '',
     generatedAt: cache.generatedAt ?? '',
-    sourceFingerprints: cache.sourceFingerprints ?? {},
+    sourceFingerprints: Object.fromEntries(
+      Object.entries(cache.sourceFingerprints ?? {}).filter(([key, value]) => fingerprintKeys.has(key) && boundedText(value, 128))
+    ),
   }
 }
 

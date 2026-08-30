@@ -263,10 +263,13 @@ async function nextJob (argv) {
 
 async function auditLog (argv) {
   if (argv.read) {
+    const result = readAuditLog({ auditFile: argv['audit-file'] })
+    if (!result.ok) process.exitCode = 1
     return {
-      ok: true,
+      ok: result.ok,
       command: 'audit-log',
-      result: readAuditLog({ auditFile: argv['audit-file'] }),
+      reasonCode: result.reasonCode,
+      result,
     }
   }
   const entry = argv.event
