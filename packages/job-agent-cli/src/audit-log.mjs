@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { getAuditLogPath } from './config.mjs'
+import { getAuditLogPath, getAuditLogReadPaths } from './config.mjs'
 import { redactSensitiveFragments } from './sensitive-text.mjs'
 
 const redactedValue = '[REDACTED]'
@@ -82,6 +82,51 @@ export function appendAuditLog (entry, { auditFile } = {}) {
     dryRun: false,
     auditFile: filePath,
     record,
+  }
+}
+
+export function readAuditLog ({ auditFile, runtimeContext } = {}) {
+  const candidates = getAuditLogReadPaths({ auditFile, runtimeContext })
+  const candidate = candidates.find(item => fs.existsSync(item.path)) ?? candidates[0]
+  if (!candidate) {
+    return {
+      ok: true,
+      reasonCode: null,
+      auditFile: null,
+      source: null,
+      records: [],
+    }
+  }
+  if (!fs.existsSync(candidate.path)) {
+    return {
+      ok: true,
+      reasonCode: null,
+      auditFile: candidate.path,
+      source: candidate.source,
+      records: [],
+    }
+  }
+
+  try {
+    const records = fs.readFileSync(candidate.path, 'utf8')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map(line => sanitizeForAudit(JSON.parse(line)))
+    return {
+      ok: true,
+      reasonCode: null,
+      auditFile: candidate.path,
+      source: candidate.source,
+      records,
+    }
+  } catch {
+    return {
+      ok: false,
+      reasonCode: 'AUDIT_LOG_INVALID',
+      auditFile: candidate.path,
+      source: candidate.source,
+      records: [],
+    }
   }
 }
 

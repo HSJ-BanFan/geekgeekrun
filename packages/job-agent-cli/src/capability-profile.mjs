@@ -19,13 +19,45 @@ const cacheFileName = 'candidate-capability-profile.json'
 const listLimit = 12
 const summaryListLimit = 8
 const summaryTextLimit = 320
-const defaultStorageFilePath = getRuntimeContext().dataRoot
+const cacheKeys = new Set(['schemaVersion', 'promptVersion', 'generatedAt', 'sourceFingerprints', 'sourceSummary', 'profile'])
+const profileKeys = new Set(['demonstratedAbilities', 'supportingEvidenceSummaries', 'targetRoleDirection', 'transferableStrengths', 'gaps', 'framingBoundaries'])
+const abilityKeys = new Set(['ability', 'evidenceSummary'])
+const fingerprintKeys = new Set(['resumeDerivedInput', 'targetRoleIntent', 'userRequirements', 'greetingRules', 'candidateTarget'])
+const sourceSummaryKeys = new Set([
+  'resumeAvailable', 'expectedJob', 'workYearDesc', 'recallKeywordCount', 'intentSignalCount',
+  'resumeSignalCount', 'greetingRuleCount', 'titleRegexConfigured', 'typeRegexConfigured',
+  'descRegexConfigured', 'userRequirementFingerprint',
+])
 
 export function getCapabilityProfileCachePath ({
-  storageDir = defaultStorageFilePath,
+  storageDir,
   cacheFilePath,
 } = {}) {
-  return cacheFilePath || path.join(storageDir, cacheFileName)
+  if (cacheFilePath) return path.resolve(String(cacheFilePath))
+  const resolvedStorageDir = storageDir === undefined
+    ? getRuntimeContext().dataRoot
+    : storageDir
+  return path.join(resolvedStorageDir, cacheFileName)
+}
+
+export function getCapabilityProfileLegacyCachePath ({
+  storageDir,
+  cacheFilePath,
+  legacyStorageDir,
+  legacyCacheFilePath,
+} = {}) {
+  if (legacyCacheFilePath) return path.resolve(String(legacyCacheFilePath))
+  if (storageDir !== undefined && legacyStorageDir === undefined) return ''
+  if (cacheFilePath && legacyStorageDir === undefined) return ''
+
+  const resolvedLegacyStorageDir = legacyStorageDir === undefined
+    ? getRuntimeContext().legacyStorageRoot
+    : legacyStorageDir
+  if (!resolvedLegacyStorageDir) return ''
+
+  const legacyPath = path.join(resolvedLegacyStorageDir, cacheFileName)
+  const primaryPath = getCapabilityProfileCachePath({ storageDir, cacheFilePath })
+  return path.resolve(legacyPath) === path.resolve(primaryPath) ? '' : legacyPath
 }
 
 export function readCapabilityProfileCache (options = {}) {
@@ -41,13 +73,35 @@ export function readCapabilityProfileCache (options = {}) {
 export function inspectCapabilityProfileCache ({
   bossConfig = {},
   candidateProfile = null,
-  storageDir = defaultStorageFilePath,
+  storageDir,
   cacheFilePath,
+  legacyStorageDir,
+  legacyCacheFilePath,
   schemaVersion = CAPABILITY_PROFILE_SCHEMA_VERSION,
   promptVersion = CAPABILITY_PROFILE_PROMPT_VERSION,
 } = {}) {
   const resolvedCachePath = getCapabilityProfileCachePath({ storageDir, cacheFilePath })
-  const cache = readCapabilityProfileCache({ cacheFilePath: resolvedCachePath })
+  const primaryRead = readCapabilityProfileCacheFile(resolvedCachePath)
+  const resolvedLegacyCachePath = getCapabilityProfileLegacyCachePath({
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
+  })
+  const legacyRead = !primaryRead.exists && resolvedLegacyCachePath
+    ? readCapabilityProfileCacheFile(resolvedLegacyCachePath)
+    : { exists: false, cache: null, invalid: false }
+  const source = primaryRead.exists
+    ? 'data'
+    : legacyRead.exists
+      ? 'legacy-storage'
+      : null
+  const sourceCacheFilePath = source === 'data'
+    ? resolvedCachePath
+    : source === 'legacy-storage'
+      ? resolvedLegacyCachePath
+      : null
+  const cache = source === 'data' ? primaryRead.cache : legacyRead.cache
   const currentSourceFingerprints = buildSourceFingerprints({ bossConfig, candidateProfile })
   const currentMetadata = {
     schemaVersion,
@@ -56,32 +110,330 @@ export function inspectCapabilityProfileCache ({
   }
 
   if (!cache) {
+    const reasons = primaryRead.exists && primaryRead.invalid
+      ? ['cache_invalid']
+      : legacyRead.exists && legacyRead.invalid
+        ? ['legacy_cache_invalid']
+        : ['cache_missing']
     return {
       exists: false,
       fresh: false,
-      reasons: ['cache_missing'],
+      reasons,
       cacheFilePath: resolvedCachePath,
+      source,
+      sourceCacheFilePath,
       currentMetadata,
       metadata: null,
       summary: null,
+      migration: buildMigrationStatus({
+        source,
+        sourceCacheFilePath,
+        targetPath: resolvedCachePath,
+        fresh: false,
+        valid: false,
+        validationReason: primaryRead.exists && primaryRead.invalid
+          ? 'CACHE_INVALID'
+          : legacyRead.exists && legacyRead.invalid
+            ? 'CACHE_INVALID'
+            : null,
+      }),
     }
   }
 
-  const reasons = getStaleReasons({
-    cache,
-    currentSourceFingerprints,
+  const validation = validateCapabilityProfileCache(cache, { bossConfig, candidateProfile })
+  const reasons = [
+    ...validation.reasons,
+    ...getStaleReasons({
+      cache,
+      currentSourceFingerprints,
+      schemaVersion,
+      promptVersion,
+    }),
+  ]
+  const fresh = validation.valid && reasons.length === 0
+  const summary = validation.valid ? summarizeCapabilityProfileCache(cache) : null
+
+  return {
+    exists: validation.valid,
+    fresh,
+    reasons,
+    cacheFilePath: resolvedCachePath,
+    source,
+    sourceCacheFilePath,
+    currentMetadata,
+    metadata: summarizeCacheMetadata(cache),
+    summary,
+    migration: buildMigrationStatus({
+      source,
+      sourceCacheFilePath,
+      targetPath: resolvedCachePath,
+      fresh,
+      valid: validation.valid,
+      validationReason: validation.reasonCode,
+    }),
+  }
+}
+
+function readCapabilityProfileCacheFile (cachePath) {
+  if (!cachePath || !fs.existsSync(cachePath)) {
+    return { exists: false, cache: null, invalid: false }
+  }
+  try {
+    const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'))
+    return {
+      exists: true,
+      cache: isRecord(cache) ? cache : null,
+      invalid: !isRecord(cache),
+    }
+  } catch {
+    return { exists: true, cache: null, invalid: true }
+  }
+}
+
+export function migrateCapabilityProfileCache ({
+  bossConfig = {},
+  candidateProfile = null,
+  storageDir,
+  cacheFilePath,
+  legacyStorageDir,
+  legacyCacheFilePath,
+  schemaVersion = CAPABILITY_PROFILE_SCHEMA_VERSION,
+  promptVersion = CAPABILITY_PROFILE_PROMPT_VERSION,
+  confirm = false,
+} = {}) {
+  const status = inspectCapabilityProfileCache({
+    bossConfig,
+    candidateProfile,
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
     schemaVersion,
     promptVersion,
   })
+  const baseResult = {
+    cacheFilePath: status.cacheFilePath,
+    sourceCacheFilePath: status.sourceCacheFilePath,
+    status,
+    migrated: false,
+    dryRun: !confirm,
+    wouldMigrate: false,
+  }
 
+  if (status.source === 'data') {
+    return {
+      ok: true,
+      ...baseResult,
+      reasonCode: 'PRIMARY_DATA_PRESENT',
+    }
+  }
+
+  if (status.source !== 'legacy-storage') {
+    return {
+      ok: true,
+      ...baseResult,
+      reasonCode: status.migration.reasonCode,
+    }
+  }
+
+  if (!status.fresh || !status.migration.available) {
+    return {
+      ok: false,
+      ...baseResult,
+      reasonCode: status.migration.reasonCode,
+    }
+  }
+
+  const cache = readCapabilityProfileCache({ cacheFilePath: status.sourceCacheFilePath })
+  const validation = validateCapabilityProfileCache(cache, { bossConfig, candidateProfile })
+  if (!validation.valid) {
+    return {
+      ok: false,
+      ...baseResult,
+      reasonCode: migrationValidationReason(validation.reasonCode),
+    }
+  }
+
+  baseResult.wouldMigrate = true
+  if (!confirm) {
+    return {
+      ok: true,
+      ...baseResult,
+      reasonCode: 'MIGRATION_CONFIRMATION_REQUIRED',
+    }
+  }
+
+  if (fs.existsSync(status.cacheFilePath)) {
+    return {
+      ok: true,
+      ...baseResult,
+      dryRun: false,
+      reasonCode: 'PRIMARY_DATA_PRESENT',
+    }
+  }
+
+  try {
+    writeJsonAtomically(status.cacheFilePath, cache)
+  } catch (err) {
+    return {
+      ok: false,
+      ...baseResult,
+      dryRun: false,
+      error: err?.message ?? String(err),
+      reasonCode: 'CAPABILITY_PROFILE_MIGRATION_FAILED',
+    }
+  }
+
+  const migratedStatus = inspectCapabilityProfileCache({
+    bossConfig,
+    candidateProfile,
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
+    schemaVersion,
+    promptVersion,
+  })
   return {
-    exists: true,
-    fresh: reasons.length === 0,
-    reasons,
-    cacheFilePath: resolvedCachePath,
-    currentMetadata,
-    metadata: summarizeCacheMetadata(cache),
-    summary: summarizeCapabilityProfileCache(cache),
+    ok: migratedStatus.source === 'data' && migratedStatus.fresh,
+    ...baseResult,
+    dryRun: false,
+    migrated: migratedStatus.source === 'data' && migratedStatus.fresh,
+    status: migratedStatus,
+    reasonCode: migratedStatus.source === 'data' && migratedStatus.fresh
+      ? null
+      : 'CAPABILITY_PROFILE_MIGRATION_FAILED',
+  }
+}
+
+/*
+ * Keep cache validation in the inspection seam.  Doctor, snapshot, refresh,
+ * and migration all consume this state so a file cannot be advertised as
+ * usable by one command and rejected by another.
+ */
+function validateCapabilityProfileCache (cache, { bossConfig = {}, candidateProfile = null } = {}) {
+  const shapeErrors = validatePersistedProfileShape(cache)
+  if (shapeErrors.length) {
+    return {
+      valid: false,
+      reasons: ['cache_schema_invalid'],
+      reasonCode: 'CACHE_SCHEMA_INVALID',
+    }
+  }
+
+  const sensitiveLeak = findSensitiveLeak(cache, { bossConfig, candidateProfile })
+  if (sensitiveLeak) {
+    return {
+      valid: false,
+      reasons: ['cache_sensitive_output'],
+      reasonCode: 'CACHE_SENSITIVE_OUTPUT',
+    }
+  }
+
+  return { valid: true, reasons: [], reasonCode: null }
+}
+
+function validatePersistedProfileShape (cache) {
+  const errors = []
+  if (!isRecord(cache)) return ['cache']
+  for (const key of Object.keys(cache)) if (!cacheKeys.has(key)) errors.push(`cache.${key}`)
+  if (typeof cache.schemaVersion !== 'string' || !cache.schemaVersion.trim()) errors.push('schemaVersion')
+  if (typeof cache.promptVersion !== 'string' || !cache.promptVersion.trim()) errors.push('promptVersion')
+  if (cache.generatedAt !== undefined && typeof cache.generatedAt !== 'string') errors.push('generatedAt')
+  if (!isRecord(cache.sourceFingerprints)) errors.push('sourceFingerprints')
+  else {
+    for (const key of Object.keys(cache.sourceFingerprints)) if (!fingerprintKeys.has(key)) errors.push(`sourceFingerprints.${key}`)
+    for (const key of fingerprintKeys) {
+      if (!boundedText(cache.sourceFingerprints[key], 128)) {
+        errors.push(`sourceFingerprints.${key}`)
+      }
+    }
+  }
+  if (!isRecord(cache.sourceSummary)) errors.push('sourceSummary')
+  else {
+    for (const key of Object.keys(cache.sourceSummary)) if (!sourceSummaryKeys.has(key)) errors.push(`sourceSummary.${key}`)
+    if (typeof cache.sourceSummary.resumeAvailable !== 'boolean') errors.push('sourceSummary.resumeAvailable')
+    for (const key of ['expectedJob', 'workYearDesc']) {
+      if (typeof cache.sourceSummary[key] !== 'string' || cache.sourceSummary[key].length > (key === 'expectedJob' ? 120 : 80)) {
+        errors.push(`sourceSummary.${key}`)
+      }
+    }
+    for (const key of ['recallKeywordCount', 'intentSignalCount', 'resumeSignalCount', 'greetingRuleCount']) {
+      if (!Number.isInteger(cache.sourceSummary[key]) || cache.sourceSummary[key] < 0) errors.push(`sourceSummary.${key}`)
+    }
+    for (const key of ['titleRegexConfigured', 'typeRegexConfigured', 'descRegexConfigured']) {
+      if (typeof cache.sourceSummary[key] !== 'boolean') errors.push(`sourceSummary.${key}`)
+    }
+    if (!/^[a-f0-9]{64}$/.test(cache.sourceSummary.userRequirementFingerprint ?? '')) {
+      errors.push('sourceSummary.userRequirementFingerprint')
+    }
+  }
+  if (!isRecord(cache.profile)) {
+    errors.push('profile')
+    return errors
+  }
+  for (const key of Object.keys(cache.profile)) if (!profileKeys.has(key)) errors.push(`profile.${key}`)
+
+  if (!Array.isArray(cache.profile.demonstratedAbilities) || !cache.profile.demonstratedAbilities.length) {
+    errors.push('profile.demonstratedAbilities')
+  } else if (cache.profile.demonstratedAbilities.some(item =>
+    !isRecord(item) || Object.keys(item).some(key => !abilityKeys.has(key)) ||
+    !boundedText(item.ability, 160) || !boundedText(item.evidenceSummary, summaryTextLimit)
+  )) {
+    errors.push('profile.demonstratedAbilities.items')
+  }
+  for (const field of ['supportingEvidenceSummaries', 'transferableStrengths', 'gaps', 'framingBoundaries']) {
+    if (!Array.isArray(cache.profile[field]) || !cache.profile[field].length) {
+      errors.push(`profile.${field}`)
+    } else if (cache.profile[field].some(item => !boundedText(item, summaryTextLimit))) {
+      errors.push(`profile.${field}.items`)
+    }
+  }
+  if (!boundedText(cache.profile.targetRoleDirection, summaryTextLimit)) errors.push('profile.targetRoleDirection')
+  return errors
+}
+
+function boundedText (value, maxLength) {
+  return hasText(value) && value.length <= maxLength
+}
+
+function hasText (value) {
+  return typeof value === 'string' && Boolean(value.trim())
+}
+
+function migrationValidationReason (reasonCode) {
+  switch (reasonCode) {
+    case 'CACHE_SCHEMA_INVALID':
+      return 'LEGACY_CACHE_SCHEMA_INVALID'
+    case 'CACHE_SENSITIVE_OUTPUT':
+      return 'LEGACY_CACHE_SENSITIVE_OUTPUT'
+    default:
+      return 'LEGACY_CACHE_INVALID'
+  }
+}
+
+function buildMigrationStatus ({
+  source,
+  sourceCacheFilePath,
+  targetPath,
+  fresh,
+  valid,
+  validationReason,
+}) {
+  const legacy = source === 'legacy-storage'
+  return {
+    available: legacy && valid && fresh,
+    sourcePath: legacy ? sourceCacheFilePath : null,
+    targetPath,
+    reasonCode: legacy
+      ? !valid
+        ? migrationValidationReason(validationReason)
+        : fresh
+          ? 'LEGACY_DATA_AVAILABLE'
+          : 'LEGACY_CACHE_NOT_FRESH'
+      : source === 'data'
+        ? 'PRIMARY_DATA_PRESENT'
+        : 'LEGACY_DATA_NOT_FOUND',
   }
 }
 
@@ -90,8 +442,10 @@ export async function buildOrRefreshCapabilityProfile ({
   candidateProfile = null,
   llmConfig = [],
   forceRefresh = false,
-  storageDir = defaultStorageFilePath,
+  storageDir,
   cacheFilePath,
+  legacyStorageDir,
+  legacyCacheFilePath,
   schemaVersion = CAPABILITY_PROFILE_SCHEMA_VERSION,
   promptVersion = CAPABILITY_PROFILE_PROMPT_VERSION,
   generateProfile = generateCapabilityProfileWithLlm,
@@ -101,7 +455,10 @@ export async function buildOrRefreshCapabilityProfile ({
   const status = inspectCapabilityProfileCache({
     bossConfig,
     candidateProfile,
-    cacheFilePath: resolvedCachePath,
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
     schemaVersion,
     promptVersion,
   })
@@ -192,7 +549,10 @@ export async function buildOrRefreshCapabilityProfile ({
   const refreshedStatus = inspectCapabilityProfileCache({
     bossConfig,
     candidateProfile,
-    cacheFilePath: resolvedCachePath,
+    storageDir,
+    cacheFilePath,
+    legacyStorageDir,
+    legacyCacheFilePath,
     schemaVersion,
     promptVersion,
   })
@@ -330,6 +690,7 @@ function getStaleReasons ({
   if (cache.schemaVersion !== schemaVersion) reasons.push('schema_version_changed')
   if (cache.promptVersion !== promptVersion) reasons.push('prompt_version_changed')
   if (!cache.generatedAt) reasons.push('generated_time_missing')
+  else if (Number.isNaN(Date.parse(cache.generatedAt))) reasons.push('generated_time_invalid')
   for (const [key, value] of Object.entries(currentSourceFingerprints)) {
     if (cache.sourceFingerprints?.[key] !== value) {
       reasons.push(`source_fingerprint_mismatch:${key}`)
@@ -343,7 +704,9 @@ function summarizeCacheMetadata (cache) {
     schemaVersion: cache.schemaVersion ?? '',
     promptVersion: cache.promptVersion ?? '',
     generatedAt: cache.generatedAt ?? '',
-    sourceFingerprints: cache.sourceFingerprints ?? {},
+    sourceFingerprints: Object.fromEntries(
+      Object.entries(cache.sourceFingerprints ?? {}).filter(([key, value]) => fingerprintKeys.has(key) && boundedText(value, 128))
+    ),
   }
 }
 
@@ -486,6 +849,11 @@ function validateCapabilityProfile (profile) {
 
 function findSensitiveLeak (value, { bossConfig = {}, candidateProfile = null } = {}) {
   const outputStrings = collectStrings(value)
+  for (const output of outputStrings) {
+    const intrinsicFragment = extractSensitiveFragments(output)
+      .find(fragment => fragment.kind !== 'phone' || !/^\d{4}-\d{2}-\d{2}$/.test(fragment.value))
+    if (intrinsicFragment) return intrinsicFragment
+  }
   const sensitiveSources = collectSensitiveSources({ bossConfig, candidateProfile })
   for (const source of sensitiveSources) {
     if (!source.value) continue
@@ -565,6 +933,21 @@ function stableSerialize (value) {
   return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableSerialize(value[key])}`).join(',')}}`
 }
 
+function writeJsonAtomically (filePath, value) {
+  const directory = path.dirname(filePath)
+  fs.mkdirSync(directory, { recursive: true })
+  const temporaryPath = path.join(
+    directory,
+    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`
+  )
+  try {
+    fs.writeFileSync(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+    fs.renameSync(temporaryPath, filePath)
+  } finally {
+    if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath)
+  }
+}
+
 function normalizeJsonContent (content) {
   const text = String(content ?? '').trim()
   const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(text)
@@ -602,4 +985,8 @@ function extractFirstJsonObject (text) {
     }
   }
   return null
+}
+
+function isRecord (value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }

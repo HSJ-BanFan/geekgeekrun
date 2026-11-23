@@ -5,7 +5,7 @@ const sensitiveFragmentPatterns = [
   ['email', /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig],
   ['windows_path', /[A-Z]:\\[^\s"'<>|]+/g],
   ['unix_path', /(?:\/Users|\/home|\/tmp|\/var|\/mnt|\/Volumes)\/[^\s"'<>]+/g],
-  ['phone', /(?:\+?\d[\d -]{8,}\d)/g],
+  ['phone', /(?<![A-Za-z0-9])(?:\+?\d[\d -]{8,}\d)(?![A-Za-z0-9])/g],
 ]
 
 export function isSensitiveProfileSignal (signal) {

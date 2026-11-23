@@ -243,6 +243,7 @@ test('acceptance validation rejects missing checklist evidence and not-applicabl
 
 function completedAcceptanceBody () {
   return fs.readFileSync('docs/job-agent/release-acceptance/template.md', 'utf8')
+    .replace(/\r\n/g, '\n')
     .replace('<version>', '0.2.0')
     .replace('- Distribution version:', '- Distribution version: 0.2.0')
     .replace('- Release tag:', '- Release tag: job-agent-v0.2.0')

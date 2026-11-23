@@ -12,6 +12,7 @@ export function getRuntimeContext ({ env = process.env, cwd = process.cwd(), hom
     const installManifestPath = env.GGR_JOB_AGENT_INSTALL_MANIFEST
       ? path.resolve(env.GGR_JOB_AGENT_INSTALL_MANIFEST)
       : ''
+    const legacyStorageRoot = path.join(homeDir, '.geekgeekrun', 'storage')
     return {
       mode,
       callerWorkingDirectory,
@@ -24,11 +25,13 @@ export function getRuntimeContext ({ env = process.env, cwd = process.cwd(), hom
       auditRoot: path.join(runtimeHome, 'audit'),
       tokenRoot: path.join(runtimeHome, 'tokens'),
       tempRoot: path.join(runtimeHome, 'temp'),
+      legacyStorageRoot,
     }
   }
 
   const runtimeHome = path.join(homeDir, '.geekgeekrun')
   const storageRoot = path.join(runtimeHome, 'storage')
+  const dataRoot = path.join(runtimeHome, 'data')
   return {
     mode,
     callerWorkingDirectory,
@@ -36,10 +39,11 @@ export function getRuntimeContext ({ env = process.env, cwd = process.cwd(), hom
     installManifestPath: '',
     configRoot: path.join(runtimeHome, 'config'),
     browserRoot: storageRoot,
-    dataRoot: storageRoot,
-    artifactRoot: storageRoot,
-    auditRoot: storageRoot,
-    tokenRoot: storageRoot,
+    dataRoot,
+    artifactRoot: path.join(dataRoot, 'artifacts'),
+    auditRoot: path.join(dataRoot, 'audit'),
+    tokenRoot: path.join(dataRoot, 'tokens'),
     tempRoot: path.join(runtimeHome, 'temp'),
+    legacyStorageRoot: storageRoot,
   }
 }

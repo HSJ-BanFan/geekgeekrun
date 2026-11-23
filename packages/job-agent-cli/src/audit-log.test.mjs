@@ -4,7 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 
-import { appendAuditLog, buildAuditRecord, sanitizeForAudit } from './audit-log.mjs'
+import { appendAuditLog, buildAuditRecord, readAuditLog, sanitizeForAudit } from './audit-log.mjs'
+import { getRuntimeContext } from './runtime-context.mjs'
 
 const longJd = [
   'Responsibilities: build Python APIs and AI agent workflows.',
@@ -158,4 +159,26 @@ test('sanitizeForAudit redacts greeting text fields while keeping safe plan meta
   assert.equal(sanitized.ruleEvaluation.greetingPlan.source, 'preset')
   assert.equal(sanitized.ruleEvaluation.greetingPlan.fallbackReason, 'guard_rejected')
   assert.equal(sanitized.actions[0].result.textResult.reason, 'NO_SAFE_GREETING_TEXT')
+})
+
+test('readAuditLog discovers a legacy source audit log when the data log is absent', () => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ggr-legacy-audit-read-'))
+  const runtimeContext = getRuntimeContext({
+    env: { GGR_JOB_AGENT_MODE: '' },
+    homeDir: tempHome,
+  })
+  const legacyAuditFile = path.join(runtimeContext.legacyStorageRoot, 'job-agent-audit.jsonl')
+
+  try {
+    fs.mkdirSync(path.dirname(legacyAuditFile), { recursive: true })
+    fs.writeFileSync(legacyAuditFile, `${JSON.stringify({ event: 'legacy-record', runId: 'run-legacy-1' })}\n`)
+
+    const result = readAuditLog({ runtimeContext })
+    assert.equal(result.ok, true)
+    assert.equal(result.source, 'legacy-storage')
+    assert.equal(result.auditFile, legacyAuditFile)
+    assert.deepEqual(result.records, [{ event: 'legacy-record', runId: 'run-legacy-1' }])
+  } finally {
+    fs.rmSync(tempHome, { recursive: true, force: true })
+  }
 })

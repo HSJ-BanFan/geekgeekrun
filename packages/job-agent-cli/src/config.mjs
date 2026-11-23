@@ -25,7 +25,7 @@ export function loadRuntimeConfig () {
   }
   const boss = sourceRuntimeFiles.readConfigFile('boss.json') ?? {}
   const llm = sourceRuntimeFiles.readConfigFile('llm.json') ?? []
-  return { boss, llm, storageFilePath: sourceStorageFilePath }
+  return { boss, llm, storageFilePath: runtimeContext.dataRoot }
 }
 
 export function readRuntimeConfigFile (fileName, fallback = null) {
@@ -84,18 +84,86 @@ export function getJobAgentBrowserProfileDir () {
   return profileDir
 }
 
-export function getAuditLogPath () {
-  const runtimeContext = getRuntimeContext()
-  return runtimeContext.mode === 'installed'
-    ? path.join(runtimeContext.auditRoot, 'job-agent-audit.jsonl')
-    : path.join(sourceStorageFilePath, 'job-agent-audit.jsonl')
+export function getAuditLogPath ({ runtimeContext = getRuntimeContext() } = {}) {
+  return path.join(runtimeContext.auditRoot, 'job-agent-audit.jsonl')
 }
 
-export function getAuthorizationTokenStorePath () {
-  const runtimeContext = getRuntimeContext()
-  return runtimeContext.mode === 'installed'
-    ? path.join(runtimeContext.tokenRoot, 'application-authorization-tokens.json')
-    : path.join(sourceStorageFilePath, 'job-agent-authorization-tokens.json')
+export function getLegacyAuditLogPath ({ runtimeContext = getRuntimeContext() } = {}) {
+  return runtimeContext.legacyStorageRoot
+    ? path.join(runtimeContext.legacyStorageRoot, 'job-agent-audit.jsonl')
+    : ''
+}
+
+export function getAuditLogReadPaths ({ auditFile, runtimeContext = getRuntimeContext() } = {}) {
+  if (auditFile) {
+    return [{ source: 'explicit', path: path.resolve(String(auditFile)) }]
+  }
+  return dedupeRuntimePaths([
+    { source: 'data', path: getAuditLogPath({ runtimeContext }) },
+    { source: 'legacy-storage', path: getLegacyAuditLogPath({ runtimeContext }) },
+  ])
+}
+
+export function getAuthorizationTokenStorePath ({ runtimeContext = getRuntimeContext() } = {}) {
+  return path.join(runtimeContext.tokenRoot, runtimeContext.mode === 'installed'
+    ? 'application-authorization-tokens.json'
+    : 'job-agent-authorization-tokens.json')
+}
+
+export function getLegacyAuthorizationTokenStorePath ({ runtimeContext = getRuntimeContext() } = {}) {
+  return runtimeContext.legacyStorageRoot
+    ? path.join(runtimeContext.legacyStorageRoot, 'job-agent-authorization-tokens.json')
+    : ''
+}
+
+export function getAuthorizationTokenStoreReadPaths ({ tokenFile, runtimeContext = getRuntimeContext() } = {}) {
+  if (tokenFile) {
+    return [{ source: 'explicit', path: path.resolve(String(tokenFile)) }]
+  }
+  return dedupeRuntimePaths([
+    { source: 'data', path: getAuthorizationTokenStorePath({ runtimeContext }) },
+    { source: 'legacy-storage', path: getLegacyAuthorizationTokenStorePath({ runtimeContext }) },
+  ])
+}
+
+export function getArtifactReadRoots ({ runtimeContext = getRuntimeContext() } = {}) {
+  return dedupeRuntimePaths([
+    { source: 'data', path: runtimeContext.artifactRoot },
+    { source: 'legacy-storage', path: runtimeContext.legacyStorageRoot },
+  ])
+}
+
+export function readRuntimeArtifact (relativePath, { runtimeContext = getRuntimeContext() } = {}) {
+  const normalizedPath = String(relativePath ?? '').trim()
+  const found = findRuntimeArtifact(normalizedPath, { runtimeContext })
+  if (!found) {
+    return {
+      ok: false,
+      reasonCode: 'ARTIFACT_NOT_FOUND',
+      artifactPath: null,
+      source: null,
+      value: null,
+    }
+  }
+
+  try {
+    const text = fs.readFileSync(found.path, 'utf8')
+    return {
+      ok: true,
+      reasonCode: null,
+      artifactPath: found.path,
+      source: found.source,
+      value: JSON.parse(text.replace(/^\uFEFF/, '')),
+    }
+  } catch {
+    return {
+      ok: false,
+      reasonCode: 'ARTIFACT_INVALID',
+      artifactPath: found.path,
+      source: found.source,
+      value: null,
+    }
+  }
 }
 
 export function readBrowserState () {
@@ -129,6 +197,35 @@ function readJsonIfPresent (filePath, fallback) {
   } catch {
     return fallback
   }
+}
+
+function findRuntimeArtifact (relativePath, { runtimeContext } = {}) {
+  if (!relativePath || path.isAbsolute(relativePath)) return null
+  for (const root of getArtifactReadRoots({ runtimeContext })) {
+    const artifactPath = path.resolve(root.path, relativePath)
+    const relativeToRoot = path.relative(root.path, artifactPath)
+    if (
+      !relativeToRoot ||
+      relativeToRoot === '..' ||
+      relativeToRoot.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativeToRoot)
+    ) continue
+    try {
+      if (fs.statSync(artifactPath).isFile()) return { ...root, path: artifactPath }
+    } catch {}
+  }
+  return null
+}
+
+function dedupeRuntimePaths (entries) {
+  const seen = new Set()
+  return entries.filter(entry => {
+    if (!entry.path) return false
+    const key = path.resolve(entry.path).toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 export function resolveInstalledLlmSecrets (llmConfig, operatorConfig, {

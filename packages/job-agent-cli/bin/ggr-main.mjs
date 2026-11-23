@@ -11,7 +11,11 @@ import { evaluateJobWithLlm } from '../src/llm-evaluator.mjs'
 import { resolveFinalDecision } from '../src/final-decision.mjs'
 import { buildCandidateProfile, summarizeCandidateProfile } from '../src/candidate-profile.mjs'
 import { resolveCityCode } from '../src/city-codes.mjs'
-import { buildOrRefreshCapabilityProfile, inspectCapabilityProfileCache } from '../src/capability-profile.mjs'
+import {
+  buildOrRefreshCapabilityProfile,
+  inspectCapabilityProfileCache,
+  migrateCapabilityProfileCache,
+} from '../src/capability-profile.mjs'
 import {
   buildGuardedPersonalizedGreetingPlan,
   buildGuardedPersonalizedGreetingSelection,
@@ -36,10 +40,10 @@ import {
   sendGreetingToMostRecentChat,
   startChatOnCurrentJob,
 } from '../src/browser-actions.mjs'
-import { appendAuditLog, buildAuditRecord, createRunId } from '../src/audit-log.mjs'
+import { appendAuditLog, buildAuditRecord, createRunId, readAuditLog } from '../src/audit-log.mjs'
 
 const argv = minimist(process.argv.slice(2), {
-  boolean: ['from-browser', 'headless', 'llm', 'confirm', 'refresh', 'include-jd', 'analyze', 'plan-only', 'allow-remote-cdp'],
+  boolean: ['from-browser', 'headless', 'llm', 'confirm', 'refresh', 'include-jd', 'analyze', 'plan-only', 'allow-remote-cdp', 'read'],
   string: [
     'job',
     'title',
@@ -152,6 +156,19 @@ function snapshot () {
 async function capabilityProfile (argv) {
   const { boss, llm } = loadRuntimeConfig()
   const candidateProfile = buildCandidateProfile(boss)
+  if (argv._[1] === 'migrate') {
+    const result = migrateCapabilityProfileCache({
+      bossConfig: boss,
+      candidateProfile,
+      confirm: argv.confirm,
+    })
+    if (!result.ok) process.exitCode = 1
+    return {
+      ...result,
+      command: 'capability-profile',
+      action: 'migrate',
+    }
+  }
   const result = await buildOrRefreshCapabilityProfile({
     bossConfig: boss,
     candidateProfile,
@@ -245,6 +262,16 @@ async function nextJob (argv) {
 }
 
 async function auditLog (argv) {
+  if (argv.read) {
+    const result = readAuditLog({ auditFile: argv['audit-file'] })
+    if (!result.ok) process.exitCode = 1
+    return {
+      ok: result.ok,
+      command: 'audit-log',
+      reasonCode: result.reasonCode,
+      result,
+    }
+  }
   const entry = argv.event
     ? readJsonFile(argv.event)
     : buildAuditRecord({
@@ -1184,6 +1211,7 @@ function usage () {
       'ggr agent <sidecar-command>',
       'ggr snapshot',
       'ggr capability-profile [--refresh]',
+      'ggr capability-profile migrate [--confirm]',
       'ggr extract-job --job job.json',
       'ggr extract-job --from-browser [--recall-keyword value] [--city code]',
       'ggr evaluate-job --job job.json [--llm]',

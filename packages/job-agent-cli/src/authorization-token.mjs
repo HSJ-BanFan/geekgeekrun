@@ -2,7 +2,10 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-import { getAuthorizationTokenStorePath } from './config.mjs'
+import {
+  getAuthorizationTokenStorePath,
+  getAuthorizationTokenStoreReadPaths,
+} from './config.mjs'
 import { normalizeJobProfile } from './job-profile.mjs'
 import { redactSensitiveFragments } from './sensitive-text.mjs'
 
@@ -35,6 +38,7 @@ export function issueAuthorizationToken ({
   expiresAt,
   now = new Date(),
   tokenFile,
+  runtimeContext,
 } = {}) {
   const issuedAt = normalizeDate(now)
   const profile = normalizeJobProfile(job ?? {})
@@ -76,15 +80,15 @@ export function issueAuthorizationToken ({
     }),
   }
 
-  const store = readAuthorizationTokenStore({ tokenFile })
+  const store = readAuthorizationTokenStore({ tokenFile, runtimeContext })
   store.tokens.push(token)
-  writeAuthorizationTokenStore(store, { tokenFile })
+  writeAuthorizationTokenStore(store, { tokenFile, runtimeContext })
 
   return {
     ok: true,
     issued: true,
     token,
-    tokenFile: resolveTokenFile(tokenFile),
+    tokenFile: resolveTokenFile(tokenFile, runtimeContext),
   }
 }
 
@@ -93,8 +97,9 @@ export function inspectAuthorizationToken ({
   tokenFile,
   now = new Date(),
   action,
+  runtimeContext,
 } = {}) {
-  const store = readAuthorizationTokenStore({ tokenFile })
+  const store = readAuthorizationTokenStore({ tokenFile, runtimeContext })
   const token = store.tokens.find(item => item?.tokenId === tokenId)
   const inspectedAt = normalizeDate(now).toISOString()
   if (!token) {
@@ -104,7 +109,8 @@ export function inspectAuthorizationToken ({
       reasonCode: reasonCode.tokenNotFound,
       inspectedAt,
       token: null,
-      tokenFile: resolveTokenFile(tokenFile),
+      tokenFile: resolveTokenFile(tokenFile, runtimeContext),
+      sourceTokenFile: store.sourceFilePath,
     }
   }
 
@@ -114,7 +120,8 @@ export function inspectAuthorizationToken ({
     ...status,
     inspectedAt,
     token,
-    tokenFile: resolveTokenFile(tokenFile),
+    tokenFile: resolveTokenFile(tokenFile, runtimeContext),
+    sourceTokenFile: store.sourceFilePath,
   }
 }
 
@@ -123,8 +130,9 @@ export function consumeAuthorizationToken ({
   tokenFile,
   now = new Date(),
   action,
+  runtimeContext,
 } = {}) {
-  const store = readAuthorizationTokenStore({ tokenFile })
+  const store = readAuthorizationTokenStore({ tokenFile, runtimeContext })
   const index = store.tokens.findIndex(item => item?.tokenId === tokenId)
   const inspectedAt = normalizeDate(now).toISOString()
   if (index === -1) {
@@ -135,7 +143,8 @@ export function consumeAuthorizationToken ({
       reasonCode: reasonCode.tokenNotFound,
       inspectedAt,
       token: null,
-      tokenFile: resolveTokenFile(tokenFile),
+      tokenFile: resolveTokenFile(tokenFile, runtimeContext),
+      sourceTokenFile: store.sourceFilePath,
     }
   }
 
@@ -148,7 +157,8 @@ export function consumeAuthorizationToken ({
       ...status,
       inspectedAt,
       token,
-      tokenFile: resolveTokenFile(tokenFile),
+      tokenFile: resolveTokenFile(tokenFile, runtimeContext),
+      sourceTokenFile: store.sourceFilePath,
     }
   }
 
@@ -157,7 +167,7 @@ export function consumeAuthorizationToken ({
     consumedAt: inspectedAt,
     consumedByAction: action ? String(action).trim() : null,
   }
-  writeAuthorizationTokenStore(store, { tokenFile })
+  writeAuthorizationTokenStore(store, { tokenFile, runtimeContext })
   return {
     ok: true,
     consumed: true,
@@ -165,24 +175,72 @@ export function consumeAuthorizationToken ({
     reasonCode: reasonCode.tokenConsumed,
     inspectedAt,
     token,
-    tokenFile: resolveTokenFile(tokenFile),
+    tokenFile: resolveTokenFile(tokenFile, runtimeContext),
+    sourceTokenFile: store.sourceFilePath,
   }
 }
 
-export function readAuthorizationTokenStore ({ tokenFile } = {}) {
-  const filePath = resolveTokenFile(tokenFile)
-  if (!fs.existsSync(filePath)) {
-    return { version: storeVersion, tokens: [] }
+export function readAuthorizationTokenStore ({ tokenFile, runtimeContext } = {}) {
+  const candidates = getAuthorizationTokenStoreReadPaths({ tokenFile, runtimeContext })
+  const candidate = candidates.find(item => fs.existsSync(item.path)) ?? candidates[0]
+  if (!candidate || !fs.existsSync(candidate.path)) {
+    return { version: storeVersion, tokens: [], source: null, sourceFilePath: null }
   }
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  const parsed = JSON.parse(fs.readFileSync(candidate.path, 'utf8'))
+  const tokens = Array.isArray(parsed?.tokens) ? parsed.tokens.map(normalizePersistedToken).filter(Boolean) : []
   return {
     version: parsed?.version === storeVersion ? parsed.version : storeVersion,
-    tokens: Array.isArray(parsed?.tokens) ? parsed.tokens : [],
+    tokens,
+    source: candidate.source,
+    sourceFilePath: candidate.path,
   }
 }
 
-function writeAuthorizationTokenStore (store, { tokenFile } = {}) {
-  const filePath = resolveTokenFile(tokenFile)
+function normalizePersistedToken (token) {
+  if (!isWellFormedTokenRecord(token)) return null
+  const normalized = {
+    tokenId: safeTokenString(token.tokenId, 160),
+    tokenType,
+    issuedAt: safeTokenString(token.issuedAt, 64),
+    expiresAt: safeTokenString(token.expiresAt, 64),
+    runId: safeTokenString(token.runId, 160),
+    jobId: safeTokenString(token.jobId, 160),
+    allowedActions: normalizeAllowedActions(token.allowedActions),
+    consumption: {
+      state: token.consumption.state === 'consumed' ? 'consumed' : 'unconsumed',
+      consumedAt: token.consumption.consumedAt == null ? null : safeTokenString(token.consumption.consumedAt, 64),
+      consumedByAction: token.consumption.consumedByAction == null ? null : safeTokenString(token.consumption.consumedByAction, 160),
+    },
+    decisionEvidence: normalizePersistedEvidence(token.decisionEvidence),
+  }
+  return normalized.allowedActions.length && normalized.runId && normalized.jobId ? normalized : null
+}
+
+function safeTokenString (value, maxLength) {
+  const text = String(value ?? '').trim()
+  return text.length <= maxLength ? text : text.slice(0, maxLength)
+}
+
+function normalizePersistedEvidence (evidence) {
+  if (!evidence || typeof evidence !== 'object') return null
+  return {
+    job: evidence.job && typeof evidence.job === 'object' ? {
+      jobId: safeString(evidence.job.jobId, 120), title: safeString(evidence.job.title, 120),
+      company: safeString(evidence.job.company, 120), city: safeString(evidence.job.city, 80),
+      salary: safeString(evidence.job.salary, 80), experience: safeString(evidence.job.experience, 80),
+      degree: safeString(evidence.job.degree, 80), labels: safeStringList(evidence.job.labels, listLimit, 80),
+      jdSummary: safeString(evidence.job.jdSummary, summaryMaxLength), jdEvidenceSnippets: summarizeEvidenceList(evidence.job.jdEvidenceSnippets),
+      jdOriginalCharacterCount: safeNumber(evidence.job.jdOriginalCharacterCount), jdOmittedCharacterCount: safeNumber(evidence.job.jdOmittedCharacterCount),
+      recallKeyword: safeString(evidence.job.recallKeyword, 120), bossName: safeString(evidence.job.bossName, 80), bossTitle: safeString(evidence.job.bossTitle, 80),
+    } : null,
+    finalDecision: evidence.finalDecision && typeof evidence.finalDecision === 'object' ? summarizeFinalDecision(evidence.finalDecision) : null,
+    ruleEvaluation: evidence.ruleEvaluation && typeof evidence.ruleEvaluation === 'object' ? summarizeRuleEvaluation(evidence.ruleEvaluation) : null,
+    llmEvaluation: evidence.llmEvaluation && typeof evidence.llmEvaluation === 'object' ? summarizeLlmEvaluation(evidence.llmEvaluation) : null,
+  }
+}
+
+function writeAuthorizationTokenStore (store, { tokenFile, runtimeContext } = {}) {
+  const filePath = resolveTokenFile(tokenFile, runtimeContext)
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   fs.writeFileSync(filePath, `${JSON.stringify({
     version: storeVersion,
@@ -257,7 +315,14 @@ function isWellFormedTokenRecord (token) {
     token.allowedActions.length &&
     token.consumption &&
     typeof token.consumption.state === 'string' &&
-    typeof token.expiresAt === 'string'
+    ['unconsumed', 'consumed'].includes(token.consumption.state) &&
+    typeof token.issuedAt === 'string' &&
+    !Number.isNaN(Date.parse(token.issuedAt)) &&
+    typeof token.expiresAt === 'string' &&
+    !Number.isNaN(Date.parse(token.expiresAt)) &&
+    token.decisionEvidence &&
+    typeof token.decisionEvidence === 'object' &&
+    !Array.isArray(token.decisionEvidence)
   )
 }
 
@@ -487,8 +552,10 @@ function createAuthorizationTokenId () {
   return `aat_${crypto.randomBytes(18).toString('base64url')}`
 }
 
-function resolveTokenFile (tokenFile) {
-  return tokenFile ? path.resolve(String(tokenFile)) : getAuthorizationTokenStorePath()
+function resolveTokenFile (tokenFile, runtimeContext) {
+  return tokenFile
+    ? path.resolve(String(tokenFile))
+    : getAuthorizationTokenStorePath({ runtimeContext })
 }
 
 function safeStringList (items, limit, maxLength) {
